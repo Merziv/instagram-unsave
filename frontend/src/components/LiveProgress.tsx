@@ -78,16 +78,20 @@ export function LiveProgress({
 
   return (
     <section
-      className="card progress-card"
+      className="stage-card progress-card"
       aria-label="Postęp operacji na żywo"
       aria-live="polite"
     >
       <div className="progress-header">
-        <div>
-          <h2 className="panel-title">Aktywna operacja: @{targetUsername}</h2>
-          <p className="progress-phase-line">
-            Etap: <strong className="phase-pill">{getPhaseLabel(phase)}</strong>
-          </p>
+        <div className="progress-title-group">
+          <div className="progress-heading-row">
+            <span className="live-pulse" aria-hidden="true" />
+            <h2 className="stage-title">@{targetUsername}</h2>
+            <strong className="phase-pill">{getPhaseLabel(phase)}</strong>
+          </div>
+          {!showCooldownBanner && message && (
+            <p className="progress-message">{message}</p>
+          )}
         </div>
 
         <button
@@ -119,21 +123,17 @@ export function LiveProgress({
         </div>
       )}
 
-      {!showCooldownBanner && message && (
-        <p className="progress-message">{message}</p>
-      )}
-
       <div className="live-counters-grid" data-testid="live-counters">
         <div className="live-counter">
-          <span className="live-counter-label">Przeskanowane posty</span>
+          <span className="live-counter-label">Posty</span>
           <span className="live-counter-value">{scannedPosts}</span>
         </div>
         <div className="live-counter">
-          <span className="live-counter-label">Przeskanowane rolki</span>
+          <span className="live-counter-label">Rolki</span>
           <span className="live-counter-value">{scannedReels}</span>
         </div>
         <div className="live-counter">
-          <span className="live-counter-label">Wykryte zapisane</span>
+          <span className="live-counter-label">Wykryte</span>
           <span className="live-counter-value">{detectedSaved}</span>
         </div>
         <div className="live-counter live-counter-green">
@@ -141,7 +141,7 @@ export function LiveProgress({
           <span className="live-counter-value">{unsavedCount}</span>
         </div>
         <div className="live-counter live-counter-red">
-          <span className="live-counter-label">Błędy / pozostałe</span>
+          <span className="live-counter-label">Błędy</span>
           <span className="live-counter-value">{failedCount}</span>
         </div>
       </div>

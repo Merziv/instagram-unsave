@@ -4,7 +4,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import App from "../App";
 import * as api from "../api";
-import type { RunEvent, RunReport } from "../types";
+import type { RunEvent, RunReport, SessionSummary } from "../types";
 
 vi.mock("../api", () => ({
   getAppInfo: vi.fn(),
@@ -131,6 +131,14 @@ beforeEach(() => {
       containers: ["Work", "Personal"],
     },
   ]);
+  mockedApi.verifySession.mockResolvedValue({
+    valid: true,
+    user_id: "99",
+    username: "logged_user",
+    profile_name: "default-release",
+    container: null,
+    error: null,
+  });
   mockedApi.listRuns.mockResolvedValue([]);
 });
 
@@ -166,12 +174,19 @@ describe("App", () => {
     const containerSelect = screen.getByLabelText(/Kontener/i);
     expect(within(containerSelect).getByText("Work")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Sprawdź sesję Firefox/i }));
+    // Automatically verifies default Firefox session on startup
     await waitFor(() => {
+      expect(mockedApi.verifySession).toHaveBeenCalledTimes(1);
       expect(mockedApi.verifySession).toHaveBeenCalledWith("default-release", null);
     });
     expect(await screen.findByText(/@logged_user/)).toBeInTheDocument();
     expect(screen.getByText(/99/)).toBeInTheDocument();
+
+    // Manual re-check still works
+    await user.click(screen.getByRole("button", { name: /Sprawdź sesję/i }));
+    await waitFor(() => {
+      expect(mockedApi.verifySession).toHaveBeenCalledTimes(2);
+    });
 
     const targetInput = screen.getByLabelText(/Konto docelowe/i);
     await user.type(targetInput, "@target_user");
@@ -269,7 +284,7 @@ describe("App", () => {
     expect(unsubscribe).toHaveBeenCalled();
   });
 
-  it("displays clear error when Firefox session verification fails", async () => {
+  it("automatically checks session on startup and displays clear error when not logged in", async () => {
     const user = userEvent.setup();
     mockedApi.verifySession.mockResolvedValue({
       valid: false,
@@ -282,18 +297,74 @@ describe("App", () => {
 
     render(<App />);
 
-    await screen.findByLabelText(/Profil Firefox/i);
-    await user.click(screen.getByRole("button", { name: /Sprawdź sesję Firefox/i }));
+    await waitFor(() => {
+      expect(mockedApi.verifySession).toHaveBeenCalledWith("default-release", null);
+    });
 
+    expect(await screen.findByTestId("session-invalid")).toHaveTextContent(
+      "Brak aktywnej sesji"
+    );
     expect(
       await screen.findByText(
         "Brak aktywnego ciasteczka sessionid dla instagram.com w profilu Firefox."
       )
     ).toBeInTheDocument();
 
-    expect(screen.getByTestId("session-warning")).toBeInTheDocument();
     await user.type(screen.getByLabelText(/Konto docelowe/i), "someone");
     expect(screen.getByRole("button", { name: /Rozpocznij usuwanie/i })).toBeDisabled();
+  });
+
+  it("shows checking status on startup and ignores stale result after profile switch", async () => {
+    const user = userEvent.setup();
+    mockedApi.listProfiles.mockResolvedValue([
+      {
+        name: "default-release",
+        path: "C:/Users/demo/AppData/Roaming/Mozilla/Firefox/Profiles/abc.default-release",
+        is_default: true,
+        containers: [],
+      },
+      {
+        name: "work-profile",
+        path: "C:/Users/demo/AppData/Roaming/Mozilla/Firefox/Profiles/xyz.work-profile",
+        is_default: false,
+        containers: [],
+      },
+    ]);
+
+    let resolveStartupCheck!: (value: SessionSummary) => void;
+    mockedApi.verifySession.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStartupCheck = resolve;
+        })
+    );
+
+    render(<App />);
+
+    expect(await screen.findByTestId("session-checking")).toHaveTextContent(
+      "Sprawdzanie sesji..."
+    );
+
+    // Switch profile before startup check resolves
+    await user.selectOptions(screen.getByLabelText(/Profil Firefox/i), "work-profile");
+    expect(screen.queryByTestId("session-checking")).not.toBeInTheDocument();
+
+    // Late startup response for default-release must be ignored
+    act(() => {
+      resolveStartupCheck({
+        valid: true,
+        user_id: "55",
+        username: "stale_user",
+        profile_name: "default-release",
+        container: null,
+        error: null,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("session-valid")).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText(/@stale_user/)).not.toBeInTheDocument();
   });
 
   it("allows inspecting recent history, resuming a partial run, and safely stopping an active run", async () => {
@@ -466,17 +537,25 @@ describe("App", () => {
 
     render(<App />);
 
-    // Subtle non-blocking error notice is shown
+    // Background startup check stays quiet when offline (no unasked error banner)
+    const profileSelect = await screen.findByLabelText(/Profil Firefox/i);
+    expect(profileSelect).toHaveValue("default-release");
+    expect(
+      screen.queryByText(/Nie udało się połączyć z GitHub\./i)
+    ).not.toBeInTheDocument();
+
+    // Clicking manual update check surfaces the non-blocking error notice
+    await user.click(screen.getByRole("button", { name: /Sprawdź aktualizacje/i }));
     expect(
       await screen.findByText(/Nie udało się połączyć z GitHub\./i)
     ).toBeInTheDocument();
 
-    // Firefox profiles and session verification still work normally
-    const profileSelect = await screen.findByLabelText(/Profil Firefox/i);
-    expect(profileSelect).toHaveValue("default-release");
-
-    await user.click(screen.getByRole("button", { name: /Sprawdź sesję Firefox/i }));
+    // Firefox profiles and automatic session verification still work normally
     expect(await screen.findByText(/@offline_tester/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Sprawdź sesję/i }));
+    await waitFor(() => {
+      expect(mockedApi.verifySession).toHaveBeenCalledTimes(2);
+    });
 
     // Starting a scan is NOT blocked by update failure
     await user.type(screen.getByLabelText(/Konto docelowe/i), "target_user");

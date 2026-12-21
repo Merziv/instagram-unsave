@@ -63,6 +63,60 @@ _WINDOWS_ENV_DEFAULTS: dict[str, str] = {
     "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
 }
 
+DEFAULT_WINDOW_WIDTH = 980
+DEFAULT_WINDOW_HEIGHT = 680
+
+
+def get_primary_work_area() -> tuple[int, int, int, int] | None:
+    """Return the primary monitor work area (left, top, width, height) in logical DIPs."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        user32 = ctypes.windll.user32
+        rect = wintypes.RECT()
+        spi_getworkarea = 0x0030
+        if not user32.SystemParametersInfoW(spi_getworkarea, 0, ctypes.byref(rect), 0):
+            return None
+
+        scale = 1.0
+        get_dpi_for_system = getattr(user32, "GetDpiForSystem", None)
+        if get_dpi_for_system is not None:
+            try:
+                dpi = int(get_dpi_for_system())
+                if dpi > 0:
+                    scale = dpi / 96.0
+            except Exception:
+                scale = 1.0
+
+        left = round(rect.left / scale)
+        top = round(rect.top / scale)
+        width = round((rect.right - rect.left) / scale)
+        height = round((rect.bottom - rect.top) / scale)
+        if width <= 0 or height <= 0:
+            return None
+        return (left, top, width, height)
+    except Exception:
+        return None
+
+
+def compute_centered_window_position(
+    window_width: int,
+    window_height: int,
+    work_area: tuple[int, int, int, int] | None,
+) -> tuple[int, int] | None:
+    """Compute top-left (x, y) coordinates that center a window within *work_area*."""
+    if work_area is None:
+        return None
+    left, top, area_width, area_height = work_area
+    if area_width <= 0 or area_height <= 0:
+        return None
+    x = left + max(0, (area_width - window_width) // 2)
+    y = top + max(0, (area_height - window_height) // 2)
+    return (x, y)
+
 
 def _safe_write(stream: Any, message: str) -> None:
     """Write to a stdio stream without crashing under PyInstaller --noconsole."""
@@ -294,6 +348,7 @@ def launch_desktop_app(
     process_spawner: Callable[[list[str]], Any] | None = None,
     fallback_opener: Callable[[str], Any] | None = None,
     server_runner: Callable[[uvicorn.Server], None] | None = None,
+    work_area_provider: Callable[[], tuple[int, int, int, int] | None] | None = None,
     early_exit_threshold_s: float = 2.0,
     initial_heartbeat_timeout_s: float = 30.0,
     heartbeat_stale_s: float = 20.0,
@@ -353,6 +408,9 @@ def launch_desktop_app(
             process_spawner if process_spawner is not None else _default_process_spawner
         )
         resolved_fallback = fallback_opener if fallback_opener is not None else webbrowser.open
+        resolved_work_area_provider = (
+            work_area_provider if work_area_provider is not None else get_primary_work_area
+        )
 
         browser_path = resolved_finder()
         use_watchdog = False
@@ -367,8 +425,16 @@ def launch_desktop_app(
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
-                "--window-size=1180,860",
+                "--disable-features=msEdgeSidebarV2",
+                f"--window-size={DEFAULT_WINDOW_WIDTH},{DEFAULT_WINDOW_HEIGHT}",
             ]
+            window_pos = compute_centered_window_position(
+                DEFAULT_WINDOW_WIDTH,
+                DEFAULT_WINDOW_HEIGHT,
+                resolved_work_area_provider(),
+            )
+            if window_pos is not None:
+                cmd.append(f"--window-position={window_pos[0]},{window_pos[1]}")
             try:
                 launch_started = time.monotonic()
                 browser_proc = resolved_spawner(cmd)

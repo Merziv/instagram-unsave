@@ -32,24 +32,14 @@ export function SessionPanel({
   const containers = currentProfile?.containers ?? [];
 
   return (
-    <section className="card panel-card" aria-label="Sesja Firefox">
-      <div className="panel-header">
-        <div>
-          <h2 className="panel-title">1. Sesja Firefox (Instagram)</h2>
-          <p className="panel-subtitle">
-            Odczytuje wyłącznie bieżącą sesję zalogowaną w Firefoxie w pamięci
-            (bez zapisu ciasteczek na dysku).
-          </p>
-        </div>
-      </div>
-
+    <section className="panel-group" aria-label="Sesja Firefox">
       {profilesError && (
         <div className="inline-alert inline-alert-error" role="alert">
           {profilesError}
         </div>
       )}
 
-      <div className="form-grid-two">
+      <div className="session-row">
         <div className="field-group">
           <label htmlFor="firefox-profile" className="field-label">
             Profil Firefox
@@ -61,9 +51,9 @@ export function SessionPanel({
             disabled={disabled || loadingProfiles || profiles.length === 0}
             onChange={(e) => onProfileChange(e.target.value)}
           >
-            {loadingProfiles && <option value="">Wykrywanie profili...</option>}
+            {loadingProfiles && <option value="">Wykrywanie...</option>}
             {!loadingProfiles && profiles.length === 0 && (
-              <option value="">Nie wykryto profili Firefox</option>
+              <option value="">Brak profili Firefox</option>
             )}
             {profiles.map((profile) => (
               <option key={profile.path} value={profile.name}>
@@ -76,7 +66,7 @@ export function SessionPanel({
 
         <div className="field-group">
           <label htmlFor="firefox-container" className="field-label">
-            Kontener (Multi-Account Containers)
+            Kontener
           </label>
           <select
             id="firefox-container"
@@ -85,7 +75,7 @@ export function SessionPanel({
             disabled={disabled || loadingProfiles || containers.length === 0}
             onChange={(e) => onContainerChange(e.target.value)}
           >
-            <option value="">Brak (domyślny kontener)</option>
+            <option value="">Domyślny</option>
             {containers.map((container) => (
               <option key={container} value={container}>
                 {container}
@@ -93,42 +83,28 @@ export function SessionPanel({
             ))}
           </select>
         </div>
-      </div>
 
-      <div className="panel-actions-row">
         <button
           type="button"
-          className="btn"
+          className="btn btn-subtle session-verify-btn"
           disabled={disabled || verifying}
           onClick={onVerify}
         >
-          {verifying ? "Sprawdzanie sesji..." : "Sprawdź sesję Firefox"}
+          {verifying ? "Sprawdzanie..." : "Sprawdź sesję"}
         </button>
-
-        {session?.valid && (
-          <div className="session-status session-status-valid" data-testid="session-valid">
-            <span>
-              Aktywna sesja: <strong>@{session.username ?? "nieznany"}</strong>
-              {session.user_id ? ` (ID: ${session.user_id})` : ""}
-            </span>
-            {session.container && (
-              <span className="session-meta">Kontener: {session.container}</span>
-            )}
-          </div>
-        )}
       </div>
 
-      {session && !session.valid && (
+      {!verifying && session && !session.valid && (
         <div
           className="inline-alert inline-alert-error"
           role="alert"
           data-testid="session-error"
         >
-          <strong>Nieaktywna sesja Firefox:</strong>{" "}
+          <strong>Brak aktywnej sesji:</strong>{" "}
           {session.error ?? "Nie udało się zweryfikować sesji Instagram."}
           <div className="inline-alert-hint">
-            Zaloguj się na instagram.com w wybranym profilu/kontenerze Firefox i
-            kliknij ponownie „Sprawdź sesję Firefox”.
+            Zaloguj się na instagram.com w wybranym profilu Firefox i kliknij
+            „Sprawdź sesję”.
           </div>
         </div>
       )}

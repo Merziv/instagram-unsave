@@ -158,6 +158,7 @@ def test_app_mode_browser_close_shuts_down_server_and_cleans_temp_profile(
         browser_finder=lambda: fake_browser,
         process_spawner=_spawner,
         fallback_opener=lambda url: fallback_calls.append(url),
+        work_area_provider=lambda: (0, 0, 1920, 1040),
         early_exit_threshold_s=0.15,
         initial_heartbeat_timeout_s=5.0,
         heartbeat_stale_s=5.0,
@@ -178,10 +179,71 @@ def test_app_mode_browser_close_shuts_down_server_and_cleans_temp_profile(
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-extensions",
-        "--window-size=1180,860",
+        "--disable-features=msEdgeSidebarV2",
+        "--window-size=980,680",
+        "--window-position=470,180",
     ]
     assert not profile_dir.exists()
     _assert_server_unreachable(url)
+
+
+def test_compute_centered_window_position_handles_offsets_small_screens_and_none() -> None:
+    import desktop_launcher
+
+    # Standard 1080p work area (excluding bottom taskbar)
+    assert desktop_launcher.compute_centered_window_position(980, 680, (0, 0, 1920, 1040)) == (
+        470,
+        180,
+    )
+    # Taskbar on left/top shifts work-area origin
+    assert desktop_launcher.compute_centered_window_position(980, 680, (60, 40, 1860, 1000)) == (
+        500,
+        200,
+    )
+    # Screen smaller than default window clamps cleanly to work-area origin
+    assert desktop_launcher.compute_centered_window_position(980, 680, (10, 20, 800, 600)) == (
+        10,
+        20,
+    )
+    # Missing or invalid work area omits explicit positioning
+    assert desktop_launcher.compute_centered_window_position(980, 680, None) is None
+    assert desktop_launcher.compute_centered_window_position(980, 680, (0, 0, 0, 1000)) is None
+
+
+def test_launch_omits_window_position_when_work_area_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import desktop_launcher
+
+    monkeypatch.setenv("IG_UNSAVE_DB_PATH", str(tmp_path / "runs.db"))
+    fake_browser = tmp_path / "msedge.exe"
+    fake_browser.write_bytes(b"")
+
+    spawned_cmds: list[list[str]] = []
+    fake_proc = _FakeBrowserProcess(exit_immediately=False)
+
+    def _spawner(cmd: list[str]) -> _FakeBrowserProcess:
+        spawned_cmds.append(list(cmd))
+
+        def _close() -> None:
+            time.sleep(0.2)
+            fake_proc.close(0)
+
+        threading.Thread(target=_close, daemon=True).start()
+        return fake_proc
+
+    exit_code = desktop_launcher.launch_desktop_app(
+        browser_finder=lambda: fake_browser,
+        process_spawner=_spawner,
+        work_area_provider=lambda: None,
+        early_exit_threshold_s=0.1,
+        poll_interval_s=0.02,
+    )
+
+    assert exit_code == 0
+    assert len(spawned_cmds) == 1
+    assert "--window-size=980,680" in spawned_cmds[0]
+    assert not any(arg.startswith("--window-position=") for arg in spawned_cmds[0])
 
 
 def test_early_browser_exit_falls_back_to_heartbeat_watchdog_instead_of_killing_server(

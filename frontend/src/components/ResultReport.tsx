@@ -143,19 +143,23 @@ export function ResultReport({
 
       <div className="summary-grid">
         <div className="summary-stat" data-testid="count-before">
-          <span className="summary-stat-label">Zapisane przed operacją</span>
-          <span className="summary-stat-total">{report.initial_saved.total}</span>
-          <span className="summary-stat-breakdown">
-            {renderBreakdown(report.initial_saved)}
-          </span>
+          <span className="summary-stat-label">Zapisane przed</span>
+          <div className="summary-stat-value-row">
+            <span className="summary-stat-total">{report.initial_saved.total}</span>
+            <span className="summary-stat-breakdown">
+              {renderBreakdown(report.initial_saved)}
+            </span>
+          </div>
         </div>
 
         <div className="summary-stat" data-testid="count-after">
-          <span className="summary-stat-label">Zapisane obecnie</span>
-          <span className="summary-stat-total">{report.current_saved.total}</span>
-          <span className="summary-stat-breakdown">
-            {renderBreakdown(report.current_saved)}
-          </span>
+          <span className="summary-stat-label">Zapisane teraz</span>
+          <div className="summary-stat-value-row">
+            <span className="summary-stat-total">{report.current_saved.total}</span>
+            <span className="summary-stat-breakdown">
+              {renderBreakdown(report.current_saved)}
+            </span>
+          </div>
         </div>
       </div>
 

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="28" y1="228" x2="228" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2a1638"/>
+      <stop offset="38%" stop-color="#9e2267"/>
+      <stop offset="72%" stop-color="#e1306c"/>
+      <stop offset="100%" stop-color="#f77737"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+    <mask id="cut">
+      <rect width="256" height="256" fill="white"/>
+      <line x1="58" y1="58" x2="198" y2="198" stroke="black" stroke-width="34" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <rect x="10" y="10" width="236" height="236" rx="54" stroke="url(#rim)" stroke-width="4"/>
+  <path
+    d="M84 58H172C180.837 58 188 65.1634 188 74V198C188 202.9 182.4 205.7 178.5 202.8L128 164.5L77.5 202.8C73.6 205.7 68 202.9 68 198V74C68 65.1634 75.1634 58 84 58Z"
+    fill="#ffffff"
+    mask="url(#cut)"
+  />
+  <line x1="60" y1="60" x2="196" y2="196" stroke="#ffffff" stroke-width="18" stroke-linecap="round"/>
+</svg>

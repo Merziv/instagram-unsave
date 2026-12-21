@@ -41,114 +41,108 @@ export function RunForm({
   const isSubmitDisabled = disabled || sessionInvalid || !targetUsername.trim();
 
   return (
-    <section className="card panel-card" aria-label="Konfiguracja skanowania">
-      <div className="panel-header">
-        <div>
-          <h2 className="panel-title">2. Cel i ustawienia bezpieczeństwa</h2>
-          <p className="panel-subtitle">
-            Skanuje wszystkie posty oraz rolki wskazanego profilu i od razu usuwa
-            zapisane pozycje.
-          </p>
-        </div>
-      </div>
-
+    <section className="panel-group" aria-label="Konfiguracja skanowania">
       <form className="run-form" onSubmit={handleSubmit}>
-        <div className="field-group">
-          <label htmlFor="target-username" className="field-label">
-            Konto docelowe (nazwa użytkownika, @handle lub link do profilu)
-          </label>
-          <input
-            id="target-username"
-            type="text"
-            className="field-control"
-            value={targetUsername}
-            disabled={disabled}
-            placeholder="np. nazwa_uzytkownika, @handle lub https://www.instagram.com/nazwa/"
-            onChange={(e) => setTargetUsername(e.target.value)}
-            autoComplete="off"
-          />
+        <div className="target-row">
+          <div className="field-group target-field">
+            <label htmlFor="target-username" className="field-label">
+              Konto docelowe
+            </label>
+            <div className="input-with-prefix">
+              <span className="input-prefix" aria-hidden="true">
+                @
+              </span>
+              <input
+                id="target-username"
+                type="text"
+                className="field-control field-control-prefixed"
+                value={targetUsername}
+                disabled={disabled}
+                placeholder="nazwa lub link do profilu"
+                onChange={(e) => setTargetUsername(e.target.value)}
+                autoComplete="off"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="btn btn-primary target-submit-btn"
+            disabled={isSubmitDisabled}
+            title={
+              sessionInvalid
+                ? "Zaloguj się na instagram.com w wybranym profilu Firefox i sprawdź sesję"
+                : undefined
+            }
+          >
+            {disabled ? "W toku..." : "Rozpocznij usuwanie"}
+          </button>
         </div>
 
-        <fieldset className="preset-fieldset" disabled={disabled}>
-          <legend className="field-label">Tryb bezpieczeństwa (rate-limit)</legend>
-          <div className="preset-options">
-            <label className="preset-option">
-              <input
-                type="radio"
-                name="safety-preset"
-                value="conservative"
-                checked={safetyPreset === "conservative"}
-                onChange={() => setSafetyPreset("conservative")}
-              />
-              <div>
-                <div className="preset-option-title">
-                  Bezpieczny — zalecany dla &gt;1k postów
-                </div>
-                <div className="preset-option-desc">
-                  Dłuższe losowe opóźnienia, częstsze przerwy bezpieczeństwa, limit
-                  120 zapytań i 40 usunięć na godzinę.
-                </div>
-              </div>
-            </label>
+        <div className="options-row">
+          <fieldset className="segmented-fieldset" disabled={disabled}>
+            <legend className="sr-only">Tempo skanowania</legend>
+            <span className="options-label" aria-hidden="true">
+              Tempo
+            </span>
+            <div className="segmented-control">
+              <label
+                className={`segmented-option${
+                  safetyPreset === "conservative"
+                    ? " segmented-option-active"
+                    : ""
+                }`}
+                title="120 zapytań/h, 40 usunięć/h, częste przerwy bezpieczeństwa"
+              >
+                <input
+                  type="radio"
+                  name="safety-preset"
+                  value="conservative"
+                  checked={safetyPreset === "conservative"}
+                  onChange={() => setSafetyPreset("conservative")}
+                />
+                <span>Bezpieczny (&gt;1k)</span>
+              </label>
 
-            <label className="preset-option">
-              <input
-                type="radio"
-                name="safety-preset"
-                value="balanced"
-                checked={safetyPreset === "balanced"}
-                onChange={() => setSafetyPreset("balanced")}
-              />
-              <div>
-                <div className="preset-option-title">Zrównoważony</div>
-                <div className="preset-option-desc">
-                  Szybsze tempo dla mniejszych kont, limit 180 zapytań i 60 usunięć
-                  na godzinę.
-                </div>
-              </div>
-            </label>
-          </div>
-        </fieldset>
+              <label
+                className={`segmented-option${
+                  safetyPreset === "balanced" ? " segmented-option-active" : ""
+                }`}
+                title="180 zapytań/h, 60 usunięć/h, dla mniejszych kont"
+              >
+                <input
+                  type="radio"
+                  name="safety-preset"
+                  value="balanced"
+                  checked={safetyPreset === "balanced"}
+                  onChange={() => setSafetyPreset("balanced")}
+                />
+                <span>Zrównoważony</span>
+              </label>
+            </div>
+          </fieldset>
 
-        <label className="checkbox-row" htmlFor="verify-after">
-          <input
-            id="verify-after"
-            type="checkbox"
-            checked={verifyAfter}
-            disabled={disabled}
-            onChange={(e) => setVerifyAfter(e.target.checked)}
-          />
-          <span>
-            Zweryfikuj liczbę po zakończeniu (przegląd read-only bez operacji zapisu)
-          </span>
-        </label>
-
-        {sessionInvalid && (
-          <div
-            className="inline-alert inline-alert-warning"
-            role="status"
-            data-testid="session-warning"
+          <label
+            className="checkbox-row"
+            htmlFor="verify-after"
+            title="Dodatkowy przegląd read-only po zakończeniu, potwierdzający liczbę zapisanych"
           >
-            Nie można rozpocząć — wybrana sesja Firefox nie jest zalogowana na
-            Instagramie. Zaloguj się w Firefoxie i zweryfikuj sesję powyżej.
-          </div>
-        )}
+            <input
+              id="verify-after"
+              type="checkbox"
+              checked={verifyAfter}
+              disabled={disabled}
+              onChange={(e) => setVerifyAfter(e.target.checked)}
+            />
+            <span>Weryfikuj wynik (read-only)</span>
+          </label>
+        </div>
 
         {submitError && (
           <div className="inline-alert inline-alert-error" role="alert">
             {submitError}
           </div>
         )}
-
-        <div className="form-submit-row">
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={isSubmitDisabled}
-          >
-            {disabled ? "Operacja w toku..." : "Rozpocznij usuwanie"}
-          </button>
-        </div>
       </form>
     </section>
   );
