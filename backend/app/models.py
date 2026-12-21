@@ -201,3 +201,14 @@ class RunEvent(BaseModel):
     cooldown_seconds: float | None = None
     report: RunReport | None = None
     timestamp: str = Field(default_factory=_utc_now_iso)
+
+
+class AppInfo(BaseModel):
+    version: str
+    github_repo: str
+    is_frozen: bool
+    can_self_update: bool
+
+
+class ShutdownRequest(BaseModel):
+    force: bool = False

@@ -17,16 +17,16 @@ from backend.app.firefox_cookies import extract_instagram_cookies, list_firefox_
 from backend.app.instagram_client import InstagramClient
 from backend.app.models import (
     FirefoxProfileInfo,
-    RunStatus,
     SafetyPresetName,
     SessionCookies,
 )
 from backend.app.rate_limiter import SAFETY_PRESETS, RateGovernor
 from backend.app.routes import router
 from backend.app.run_store import RunStore
+from backend.app.runtime_paths import get_default_db_path, get_frontend_dist_dir
 from backend.app.unsave_service import UnsaveService
+from backend.app.version import APP_VERSION
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _ALLOWED_ORIGINS = [
     "http://127.0.0.1:5173",
     "http://localhost:5173",
@@ -48,17 +48,18 @@ def create_app(
     client_factory: Callable[[SessionCookies], Any] | None = None,
     governor_factory: Callable[[SafetyPresetName], RateGovernor] | None = None,
     frontend_dist_dir: Path | None = None,
+    shutdown_callback: Callable[[], None] | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
+    updater_service: Any = None,
 ) -> FastAPI:
     """Build and wire the localhost-only FastAPI application."""
-    resolved_db = Path(db_path) if db_path is not None else (_PROJECT_ROOT / "data" / "runs.db")
+    resolved_db = Path(db_path) if db_path is not None else get_default_db_path()
     resolved_cookie_extractor = cookie_extractor or extract_instagram_cookies
     resolved_profile_lister = profile_lister or list_firefox_profiles
     resolved_client_factory = client_factory or _default_client_factory
     resolved_governor_factory = governor_factory or _default_governor_factory
     resolved_dist = (
-        Path(frontend_dist_dir)
-        if frontend_dist_dir is not None
-        else (_PROJECT_ROOT / "frontend" / "dist")
+        Path(frontend_dist_dir) if frontend_dist_dir is not None else get_frontend_dist_dir()
     )
 
     store = RunStore(resolved_db)
@@ -72,18 +73,16 @@ def create_app(
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         yield
         svc: UnsaveService = application.state.service
-        if svc.has_active_run():
-            for report in application.state.store.list_reports(limit=5):
-                if report.status == RunStatus.RUNNING:
-                    svc.request_stop(report.run_id)
-                    try:
-                        await asyncio.wait_for(svc.wait_for_run(report.run_id), timeout=2.0)
-                    except (asyncio.TimeoutError, KeyError):
-                        pass
+        active_run_id = svc.active_run_id
+        if active_run_id is not None and svc.request_stop_active():
+            try:
+                await asyncio.wait_for(svc.wait_for_run(active_run_id), timeout=2.0)
+            except (asyncio.TimeoutError, KeyError):
+                pass
 
     application = FastAPI(
         title="Instagram Saved-Posts Unsave App",
-        version="0.1.0",
+        version=APP_VERSION,
         lifespan=lifespan,
     )
     application.state.store = store
@@ -92,6 +91,9 @@ def create_app(
     application.state.profile_lister = resolved_profile_lister
     application.state.client_factory = resolved_client_factory
     application.state.governor_factory = resolved_governor_factory
+    application.state.shutdown_callback = shutdown_callback
+    application.state.on_heartbeat = on_heartbeat
+    application.state.updater_service = updater_service
 
     application.add_middleware(
         CORSMiddleware,

@@ -1,0 +1,457 @@
+"""Single-file desktop launcher for Instagram Saved-Posts Unsave App."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import uvicorn
+
+from backend.app.version import APP_VERSION
+
+
+def _load_create_app() -> Callable[..., Any]:
+    """Lazily import create_app so importing the launcher never initializes the default DB."""
+    from backend.app.main import create_app
+
+    return create_app
+
+_BROWSER_SPECS: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ...]], ...] = (
+    # Priority 1: Microsoft Edge
+    (
+        (
+            ("PROGRAMFILES(X86)", r"Microsoft\Edge\Application\msedge.exe"),
+            ("PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
+            ("LOCALAPPDATA", r"Microsoft\Edge\Application\msedge.exe"),
+        ),
+        ("msedge", "msedge.exe"),
+    ),
+    # Priority 2: Google Chrome
+    (
+        (
+            ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
+            ("PROGRAMFILES(X86)", r"Google\Chrome\Application\chrome.exe"),
+            ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+        ),
+        ("chrome", "chrome.exe", "google-chrome"),
+    ),
+    # Priority 3: Brave
+    (
+        (
+            ("PROGRAMFILES", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ("PROGRAMFILES(X86)", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ("LOCALAPPDATA", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ),
+        ("brave", "brave.exe", "brave-browser"),
+    ),
+)
+
+_WINDOWS_ENV_DEFAULTS: dict[str, str] = {
+    "PROGRAMFILES": r"C:\Program Files",
+    "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
+}
+
+
+def _safe_write(stream: Any, message: str) -> None:
+    """Write to a stdio stream without crashing under PyInstaller --noconsole."""
+    if stream is None:
+        return
+    try:
+        stream.write(message)
+        stream.flush()
+    except OSError:
+        pass
+
+
+def _build_uvicorn_config(app: Any, *, host: str, port: int) -> uvicorn.Config:
+    """Create a Uvicorn config safe when sys.stdout/sys.stderr are None (--noconsole)."""
+    return uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        access_log=False,
+        log_config=None,
+    )
+
+
+def find_free_port(host: str = "127.0.0.1") -> int:
+    """Bind an ephemeral TCP socket on *host* and return the allocated free port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def find_app_mode_browser() -> Path | None:
+    """Locate a Chromium-based browser supporting --app mode (Edge -> Chrome -> Brave)."""
+    for env_candidates, which_names in _BROWSER_SPECS:
+        seen: set[Path] = set()
+        for env_var, rel_path in env_candidates:
+            base = os.environ.get(env_var)
+            if base is None and sys.platform == "win32":
+                base = _WINDOWS_ENV_DEFAULTS.get(env_var)
+            if not base or not base.strip():
+                continue
+            candidate = Path(base.strip()) / rel_path
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            if candidate.is_file():
+                return candidate
+
+        for name in which_names:
+            found = shutil.which(name)
+            if found:
+                candidate = Path(found)
+                if candidate.is_file():
+                    return candidate
+
+    return None
+
+
+def _default_process_spawner(cmd: list[str]) -> subprocess.Popen[bytes]:
+    """Launch a browser process safely even under PyInstaller --noconsole."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def _wait_for_server_ready(
+    base_url: str,
+    *,
+    timeout_s: float = 15.0,
+    shutdown_event: threading.Event | None = None,
+    server_thread: threading.Thread | None = None,
+    require_thread_alive: bool = True,
+) -> bool:
+    """Poll GET /api/app/info until HTTP 200 or timeout/shutdown."""
+    deadline = time.monotonic() + timeout_s
+    info_url = f"{base_url}/api/app/info"
+    with httpx.Client(timeout=1.0, trust_env=False) as client:
+        while time.monotonic() < deadline:
+            if shutdown_event is not None and shutdown_event.is_set():
+                return False
+            if require_thread_alive and server_thread is not None and not server_thread.is_alive():
+                return False
+            try:
+                resp = client.get(info_url)
+                if resp.status_code == 200:
+                    return True
+            except httpx.HTTPError:
+                pass
+            if shutdown_event is not None:
+                if shutdown_event.wait(timeout=0.05):
+                    return False
+            else:
+                time.sleep(0.05)
+    return False
+
+
+def _terminate_process_nonblocking(proc: Any) -> None:
+    """Send terminate to *proc* if still alive without blocking the caller."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def _terminate_process(proc: Any, *, wait_timeout_s: float = 3.0) -> None:
+    """Cleanly terminate *proc* if still alive, falling back to kill if needed."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            wait_fn = getattr(proc, "wait", None)
+            if callable(wait_fn):
+                try:
+                    wait_fn(timeout=wait_timeout_s)
+                except Exception:
+                    kill_fn = getattr(proc, "kill", None)
+                    if callable(kill_fn) and proc.poll() is None:
+                        kill_fn()
+                        try:
+                            wait_fn(timeout=1.0)
+                        except Exception:
+                            pass
+    except OSError:
+        pass
+
+
+def _cleanup_temp_dir(tmp_dir: Path | None) -> None:
+    """Remove a temporary directory, tolerating brief Windows handle release delays."""
+    if tmp_dir is None or not tmp_dir.exists():
+        return
+    for attempt in range(5):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if not tmp_dir.exists():
+            return
+        if attempt < 4:
+            time.sleep(0.1)
+
+
+def run_smoke_check() -> int:
+    """Boot the real app on a temp DB + ephemeral port, verify SPA and API, and exit cleanly."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ig_unsave_smoke_"))
+    server: uvicorn.Server | None = None
+    server_thread: threading.Thread | None = None
+    prev_db_env = os.environ.get("IG_UNSAVE_DB_PATH")
+
+    try:
+        db_path = tmp_dir / "smoke_runs.db"
+        os.environ["IG_UNSAVE_DB_PATH"] = str(db_path)
+        host = "127.0.0.1"
+        port = find_free_port(host)
+        base_url = f"http://{host}:{port}"
+
+        create_app = _load_create_app()
+        app = create_app(db_path=db_path)
+        config = _build_uvicorn_config(app, host=host, port=port)
+        server = uvicorn.Server(config)
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+        server_thread = threading.Thread(
+            target=server.run,
+            name="uvicorn-smoke-check",
+            daemon=True,
+        )
+        server_thread.start()
+
+        if not _wait_for_server_ready(base_url, timeout_s=15.0, server_thread=server_thread):
+            raise RuntimeError(f"Embedded server did not become ready at {base_url}")
+
+        with httpx.Client(base_url=base_url, timeout=5.0, trust_env=False) as client:
+            root_resp = client.get("/")
+            if root_resp.status_code != 200:
+                raise RuntimeError(f"GET / returned HTTP {root_resp.status_code}")
+            content_type = root_resp.headers.get("content-type", "").lower()
+            body_lower = root_resp.text.lower()
+            if "text/html" not in content_type or (
+                "<html" not in body_lower and "<!doctype html" not in body_lower
+            ):
+                raise RuntimeError("GET / did not return HTML content")
+
+            info_resp = client.get("/api/app/info")
+            if info_resp.status_code != 200:
+                raise RuntimeError(f"GET /api/app/info returned HTTP {info_resp.status_code}")
+            info_data = info_resp.json()
+            if not isinstance(info_data, dict) or info_data.get("version") != APP_VERSION:
+                raise RuntimeError(
+                    f"GET /api/app/info version mismatch: expected {APP_VERSION!r}, got {info_data!r}"
+                )
+
+            runs_resp = client.get("/api/runs")
+            if runs_resp.status_code != 200:
+                raise RuntimeError(f"GET /api/runs returned HTTP {runs_resp.status_code}")
+            runs_data = runs_resp.json()
+            if not isinstance(runs_data, list):
+                raise RuntimeError(f"GET /api/runs did not return a JSON list: {runs_data!r}")
+
+        _safe_write(
+            sys.stdout,
+            f"SMOKE CHECK OK: version={APP_VERSION}, runs={len(runs_data)}, url={base_url}\n",
+        )
+        return 0
+    except Exception as exc:
+        _safe_write(sys.stderr, f"SMOKE CHECK FAILED: {exc}\n")
+        return 1
+    finally:
+        if server is not None:
+            server.should_exit = True
+        if server_thread is not None:
+            server_thread.join(timeout=5.0)
+        if prev_db_env is None:
+            os.environ.pop("IG_UNSAVE_DB_PATH", None)
+        else:
+            os.environ["IG_UNSAVE_DB_PATH"] = prev_db_env
+        _cleanup_temp_dir(tmp_dir)
+
+
+def launch_desktop_app(
+    *,
+    host: str = "127.0.0.1",
+    browser_finder: Callable[[], Path | None] | None = None,
+    process_spawner: Callable[[list[str]], Any] | None = None,
+    fallback_opener: Callable[[str], Any] | None = None,
+    server_runner: Callable[[uvicorn.Server], None] | None = None,
+    early_exit_threshold_s: float = 2.0,
+    initial_heartbeat_timeout_s: float = 30.0,
+    heartbeat_stale_s: float = 20.0,
+    poll_interval_s: float = 0.25,
+) -> int:
+    """Start the embedded backend, open a dedicated desktop window, and shut down on close."""
+    port = find_free_port(host)
+    url = f"http://{host}:{port}"
+
+    shutdown_event = threading.Event()
+    last_heartbeat: list[float | None] = [None]
+    server_ref: list[uvicorn.Server | None] = [None]
+    browser_proc_ref: list[Any] = [None]
+    tmp_profile: Path | None = None
+
+    def _on_heartbeat() -> None:
+        last_heartbeat[0] = time.monotonic()
+
+    def _on_shutdown() -> None:
+        shutdown_event.set()
+        srv = server_ref[0]
+        if srv is not None:
+            srv.should_exit = True
+        _terminate_process_nonblocking(browser_proc_ref[0])
+
+    create_app = _load_create_app()
+    app = create_app(
+        shutdown_callback=_on_shutdown,
+        on_heartbeat=_on_heartbeat,
+    )
+    config = _build_uvicorn_config(app, host=host, port=port)
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    server_ref[0] = server
+
+    runner_target = (lambda: server_runner(server)) if server_runner is not None else server.run
+    server_thread = threading.Thread(
+        target=runner_target,
+        name="uvicorn-server",
+        daemon=True,
+    )
+    server_thread.start()
+
+    try:
+        ready = _wait_for_server_ready(
+            url,
+            timeout_s=15.0,
+            shutdown_event=shutdown_event,
+            server_thread=server_thread,
+            require_thread_alive=server_runner is None,
+        )
+        if not ready:
+            return 0 if shutdown_event.is_set() else 1
+
+        resolved_finder = browser_finder if browser_finder is not None else find_app_mode_browser
+        resolved_spawner = (
+            process_spawner if process_spawner is not None else _default_process_spawner
+        )
+        resolved_fallback = fallback_opener if fallback_opener is not None else webbrowser.open
+
+        browser_path = resolved_finder()
+        use_watchdog = False
+        server_crashed = False
+
+        if browser_path is not None:
+            tmp_profile = Path(tempfile.mkdtemp(prefix="ig_unsave_browser_"))
+            cmd = [
+                str(browser_path),
+                f"--app={url}",
+                f"--user-data-dir={tmp_profile}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--window-size=1180,860",
+            ]
+            try:
+                launch_started = time.monotonic()
+                browser_proc = resolved_spawner(cmd)
+                browser_proc_ref[0] = browser_proc
+            except OSError:
+                browser_proc = None
+                resolved_fallback(url)
+                use_watchdog = True
+
+            if browser_proc is not None:
+                if shutdown_event.is_set():
+                    _terminate_process_nonblocking(browser_proc)
+                else:
+                    while not shutdown_event.is_set():
+                        if server_runner is None and not server_thread.is_alive():
+                            if not shutdown_event.is_set():
+                                server_crashed = True
+                            break
+                        if browser_proc.poll() is not None:
+                            elapsed = time.monotonic() - launch_started
+                            if elapsed >= early_exit_threshold_s:
+                                use_watchdog = False
+                            else:
+                                use_watchdog = True
+                            break
+                        shutdown_event.wait(timeout=poll_interval_s)
+        else:
+            resolved_fallback(url)
+            use_watchdog = True
+
+        if use_watchdog and not server_crashed and not shutdown_event.is_set():
+            watchdog_started = time.monotonic()
+            while not shutdown_event.is_set():
+                if server_runner is None and not server_thread.is_alive():
+                    if not shutdown_event.is_set():
+                        server_crashed = True
+                    break
+                now = time.monotonic()
+                hb = last_heartbeat[0]
+                if hb is None:
+                    if now - watchdog_started >= initial_heartbeat_timeout_s:
+                        break
+                else:
+                    if now - hb > heartbeat_stale_s:
+                        break
+                shutdown_event.wait(timeout=poll_interval_s)
+
+        return 1 if server_crashed else 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        shutdown_event.set()
+        server.should_exit = True
+        server_thread.join(timeout=5.0)
+        _terminate_process(browser_proc_ref[0])
+        _cleanup_temp_dir(tmp_profile)
+
+
+class _NoConsoleSafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that does not crash if stdout/stderr is None under --noconsole."""
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        if message:
+            target = file if file is not None else sys.stderr
+            _safe_write(target, message)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for the desktop launcher."""
+    parser = _NoConsoleSafeArgumentParser(
+        prog="InstagramUnsave",
+        description="Launch Instagram Saved-Posts Unsave desktop application.",
+    )
+    parser.add_argument(
+        "--smoke-check",
+        action="store_true",
+        help="Start embedded server on an ephemeral port, verify SPA + API, and exit.",
+    )
+    args = parser.parse_args(argv)
+    if args.smoke_check:
+        return run_smoke_check()
+    return launch_desktop_app()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

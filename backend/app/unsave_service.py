@@ -178,6 +178,12 @@ class UnsaveService:
         self._launch_task(run_id, self._execute_verify_only(run_id, session))
         return run_id
 
+    @property
+    def active_run_id(self) -> str | None:
+        if not self.has_active_run():
+            return None
+        return self._active_run_id
+
     def request_stop(self, run_id: str) -> bool:
         if self._active_run_id != run_id or not self.has_active_run():
             return False
@@ -186,6 +192,11 @@ class UnsaveService:
             return False
         cancel_event.set()
         return True
+
+    def request_stop_active(self) -> bool:
+        if not self.has_active_run() or self._active_run_id is None:
+            return False
+        return self.request_stop(self._active_run_id)
 
     async def wait_for_run(self, run_id: str) -> RunReport:
         task = self._tasks.get(run_id)

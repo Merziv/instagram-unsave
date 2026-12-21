@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import AsyncIterator
 from urllib.parse import urlsplit
 
@@ -11,15 +12,19 @@ from fastapi.responses import StreamingResponse
 
 from backend.app.firefox_cookies import CookieExtractionError
 from backend.app.models import (
+    AppInfo,
     FirefoxProfileInfo,
     RunCreateRequest,
     RunReport,
     SessionSummary,
     SessionVerifyRequest,
+    ShutdownRequest,
 )
 from backend.app.rate_limiter import InstagramSafetyAbort
 from backend.app.run_store import RunStore
+from backend.app.runtime_paths import get_github_repo, is_frozen
 from backend.app.unsave_service import ActiveRunConflictError, UnsaveService
+from backend.app.version import APP_VERSION
 
 _USERNAME_RE = re.compile(r"^[a-z0-9._]{1,30}$")
 _RESERVED_PATHS = frozenset(
@@ -77,6 +82,49 @@ def normalize_instagram_username(raw: str) -> str:
         )
 
     return candidate
+
+
+@router.get("/app/info", response_model=AppInfo)
+async def get_app_info() -> AppInfo:
+    frozen = is_frozen()
+    return AppInfo(
+        version=APP_VERSION,
+        github_repo=get_github_repo(),
+        is_frozen=frozen,
+        can_self_update=frozen and sys.platform == "win32",
+    )
+
+
+@router.post("/app/heartbeat")
+async def app_heartbeat(request: Request) -> dict[str, bool]:
+    on_heartbeat = getattr(request.app.state, "on_heartbeat", None)
+    if callable(on_heartbeat):
+        on_heartbeat()
+    return {"ok": True}
+
+
+@router.post("/app/shutdown")
+async def shutdown_app(
+    request: Request,
+    req: ShutdownRequest | None = Body(default=None),
+) -> dict[str, bool]:
+    payload = req or ShutdownRequest()
+    service: UnsaveService = request.app.state.service
+
+    if service.has_active_run() and not payload.force:
+        raise HTTPException(
+            status_code=409,
+            detail="Operacja skanowania jest w toku. Zatrzymaj ją lub użyj force=true, aby zamknąć aplikację.",
+        )
+
+    shutdown_callback = getattr(request.app.state, "shutdown_callback", None)
+    if not callable(shutdown_callback):
+        return {"shutting_down": False}
+
+    if payload.force and service.has_active_run():
+        service.request_stop_active()
+    shutdown_callback()
+    return {"shutting_down": True}
 
 
 @router.get("/session/profiles", response_model=list[FirefoxProfileInfo])
