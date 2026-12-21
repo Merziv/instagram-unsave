@@ -1,0 +1,260 @@
+import type { JSX } from "react";
+import type {
+  CountBreakdown,
+  MediaKind,
+  RunReport,
+  RunStatus,
+  VerificationReport,
+} from "../types";
+
+export interface ResultReportProps {
+  report: RunReport;
+  onResume?: () => void;
+  onVerify?: () => void;
+  busy?: boolean;
+}
+
+function formatPolishCount(
+  count: number,
+  singular: string,
+  few: string,
+  many: string
+): string {
+  const abs = Math.abs(count);
+  const mod10 = abs % 10;
+  const mod100 = abs % 100;
+  if (abs === 1) {
+    return `${count} ${singular}`;
+  }
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+    return `${count} ${few}`;
+  }
+  return `${count} ${many}`;
+}
+
+function formatBreakdown(posts: number, reels: number): string {
+  return `${formatPolishCount(posts, "post", "posty", "postów")}, ${formatPolishCount(
+    reels,
+    "rolka",
+    "rolki",
+    "rolek"
+  )}`;
+}
+
+function formatKindTag(kind: MediaKind): string {
+  return kind === "reel" ? "Rolka" : "Post";
+}
+
+function getStatusPresentation(status: RunStatus): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case "success":
+      return { label: "Sukces", className: "badge badge-success" };
+    case "partial_success":
+      return { label: "Częściowy sukces", className: "badge badge-partial" };
+    case "failed":
+      return { label: "Problemy / Przerwano", className: "badge badge-failed" };
+    case "running":
+      return { label: "W trakcie", className: "badge badge-running" };
+  }
+}
+
+function getVerificationPresentation(verification: VerificationReport): {
+  label: string;
+  className: string;
+} {
+  if (verification.status === "completed") {
+    const discrepancies = verification.discrepancy_urls.length;
+    if (discrepancies > 0) {
+      return {
+        label: `Wykryto rozbieżności (${discrepancies})`,
+        className: "verification-pill verification-pill-discrepancy",
+      };
+    }
+    return {
+      label: "Zweryfikowano przeglądem read-only",
+      className: "verification-pill verification-pill-verified",
+    };
+  }
+  if (verification.status === "failed") {
+    return {
+      label: "Błąd weryfikacji",
+      className: "verification-pill verification-pill-failed",
+    };
+  }
+  if (
+    verification.status === "skipped_disabled" ||
+    verification.status === "skipped_abort"
+  ) {
+    return {
+      label: "Weryfikacja pominięta",
+      className: "verification-pill",
+    };
+  }
+  return {
+    label: "Weryfikacja oczekuje",
+    className: "verification-pill",
+  };
+}
+
+function renderBreakdown(counts: CountBreakdown): string {
+  return formatBreakdown(counts.posts, counts.reels);
+}
+
+export function ResultReport({
+  report,
+  onResume,
+  onVerify,
+  busy = false,
+}: ResultReportProps): JSX.Element {
+  const statusInfo = getStatusPresentation(report.status);
+  const verificationInfo = getVerificationPresentation(report.verification);
+
+  const hasUnsaved = report.unsaved_items.length > 0;
+  const hasRemaining = report.remaining_items.length > 0;
+  const isZeroSavedSuccess =
+    report.status === "success" && !hasUnsaved && !hasRemaining;
+
+  const redGroupHeading =
+    report.status === "failed"
+      ? `Wykryte do momentu przerwania (${report.remaining_items.length})`
+      : `Nadal zapisane / Nieusunięte (${report.remaining_items.length})`;
+
+  const showVerifyButton =
+    report.verification.status !== "completed" &&
+    report.status !== "running" &&
+    Boolean(onVerify);
+
+  const showResumeButton = report.resumable;
+
+  return (
+    <section className="card report-card" aria-label="Raport operacji">
+      <header className="report-header">
+        <div className="report-title-block">
+          <h2 className="report-title">Raport: @{report.target_username}</h2>
+          <p className="report-scanned">
+            Przeskanowano: {formatBreakdown(report.scanned_posts, report.scanned_reels)}
+          </p>
+        </div>
+        <span className={statusInfo.className}>{statusInfo.label}</span>
+      </header>
+
+      <div className="summary-grid">
+        <div className="summary-stat" data-testid="count-before">
+          <span className="summary-stat-label">Zapisane przed operacją</span>
+          <span className="summary-stat-total">{report.initial_saved.total}</span>
+          <span className="summary-stat-breakdown">
+            {renderBreakdown(report.initial_saved)}
+          </span>
+        </div>
+
+        <div className="summary-stat" data-testid="count-after">
+          <span className="summary-stat-label">Zapisane obecnie</span>
+          <span className="summary-stat-total">{report.current_saved.total}</span>
+          <span className="summary-stat-breakdown">
+            {renderBreakdown(report.current_saved)}
+          </span>
+        </div>
+      </div>
+
+      <div className="verification-row">
+        <span className={verificationInfo.className}>{verificationInfo.label}</span>
+        {report.verification.error && (
+          <span className="item-error-reason">{report.verification.error}</span>
+        )}
+      </div>
+
+      {report.abort_reason && (
+        <div className="abort-callout" role="alert" data-testid="abort-reason">
+          <div className="abort-callout-header">
+            <span>Powód przerwania</span>
+            {report.abort_code && (
+              <span className="abort-code-tag">{report.abort_code}</span>
+            )}
+          </div>
+          <p className="abort-callout-text">{report.abort_reason}</p>
+        </div>
+      )}
+
+      {isZeroSavedSuccess && (
+        <p className="empty-saved-notice">
+          Brak zapisanych postów ani rolek u tego użytkownika.
+        </p>
+      )}
+
+      {hasUnsaved && (
+        <div className="link-group link-group-green" data-testid="green-group">
+          <h3 className="link-group-title">
+            Usunięte z zapisanych ({report.unsaved_items.length})
+          </h3>
+          <ul className="link-list">
+            {report.unsaved_items.map((item) => (
+              <li key={item.media_pk} className="link-list-item">
+                <span className="kind-tag">{formatKindTag(item.kind)}</span>
+                <a
+                  href={item.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="link-green"
+                >
+                  {item.url}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {hasRemaining && (
+        <div className="link-group link-group-red" data-testid="red-group">
+          <h3 className="link-group-title">{redGroupHeading}</h3>
+          <ul className="link-list">
+            {report.remaining_items.map((item) => (
+              <li key={item.media_pk} className="link-list-item">
+                <span className="kind-tag">{formatKindTag(item.kind)}</span>
+                <a
+                  href={item.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="link-red"
+                >
+                  {item.url}
+                </a>
+                {item.error_reason && (
+                  <span className="item-error-reason">{item.error_reason}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {(showResumeButton || showVerifyButton) && (
+        <div className="report-actions">
+          {showResumeButton && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => onResume?.()}
+            >
+              Wznów od punktu zatrzymania
+            </button>
+          )}
+          {showVerifyButton && (
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => onVerify?.()}
+            >
+              Zweryfikuj ponownie (read-only)
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

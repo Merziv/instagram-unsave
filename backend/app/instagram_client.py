@@ -1,0 +1,832 @@
+"""Firefox-impersonated Instagram Polaris GraphQL client with live Relay op discovery and safety checks."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from curl_cffi.requests import AsyncSession
+
+from backend.app.models import AbortCode, MediaItem, MediaKind, SessionCookies
+from backend.app.rate_limiter import InstagramSafetyAbort, classify_response_error
+
+_SECURITY_ABORT_CODES = frozenset(
+    {
+        AbortCode.CHECKPOINT_REQUIRED,
+        AbortCode.CHALLENGE_REQUIRED,
+        AbortCode.SENTRY_BLOCK,
+        AbortCode.FEEDBACK_REQUIRED,
+        AbortCode.SESSION_EXPIRED,
+        AbortCode.LOGIN_REDIRECT,
+        AbortCode.RATE_LIMITED,
+    }
+)
+
+_OP_RE = re.compile(
+    r'__d\("([A-Za-z0-9_]+)_instagramRelayOperation",\[\],\(function\([^)]*\)\{[a-z]\.exports="(\d+)"\}\)'
+)
+_GRAPHQL_DEPS_RE = re.compile(r'__d\("([A-Za-z0-9_]+)\.graphql",\[([^\]]+)\]')
+_RELAY_PROVIDER_RE = re.compile(r'"([A-Za-z0-9_]+)\.relayprovider"')
+_CDN_JS_RE = re.compile(
+    r'https:\\?/\\?/static\.cdninstagram\.com\\?/rsrc\.php\\?/[^\s"\'<>\\]+\.js[^\s"\'<>\\]*'
+)
+_LSD_RE = re.compile(r'"LSD",\[\],\{"token":"([^"]+)"')
+_DTSG_RE = re.compile(r'"DTSGInitialData",\[\],\{"token":"([^"]+)"')
+_PROFILE_ID_RE = re.compile(r'"profile_id"\s*:\s*"(\d+)"')
+
+DEFAULT_RELAY_OPS: dict[str, str] = {
+    "PolarisProfilePageContentQuery": "29442174885450179",
+    "PolarisProfilePostsQuery": "29516884687930492",
+    "PolarisProfilePostsTabContentQuery_connection": "29449724954648667",
+    "PolarisProfileReelsTabContentQuery": "29591637413831202",
+    "PolarisProfileReelsTabContentQuery_connection": "30449546781305106",
+    "PolarisPostRootQuery": "29878971921787941",
+    "PolarisAPIUnsavePostMutation": "27203919972607144",
+    "usePolarisSaveMediaUnsaveMutation": "27371251859134880",
+}
+
+DEFAULT_RELAY_PROVIDERS: dict[str, list[str]] = {
+    "PolarisProfilePageContentQuery": [
+        "PolarisCannesGuardianExperienceEnabled",
+        "PolarisCASB976ProfileEnabled",
+        "PolarisProfileInformTreatmentBannerEnabled",
+        "PolarisWebSchoolsEnabled",
+        "PolarisProfileRingsGradientEnabled",
+        "PolarisLegalReportEnabled",
+        "PolarisRepostsConsumptionEnabled",
+        "PolarisShortDramaEnabled",
+    ],
+    "PolarisProfilePostsQuery": [
+        "PolarisProductTagIndicatorEnabled",
+        "PolarisLinksInMediaEnabled",
+        "PolarisMultiCaptionCarouselEnabled",
+        "PolarisShortDramaEnabled",
+        "PolarisFeaturesViewCountEnabled",
+        "PolarisSEOIsCrawler",
+        "PolarisThreadsStyleCommentsEnabled",
+        "PolarisReelsRecoDebugOverlayEnabled",
+    ],
+    "PolarisProfilePostsTabContentQuery_connection": [
+        "PolarisMultiCaptionCarouselEnabled",
+        "PolarisLinksInMediaEnabled",
+        "PolarisProductTagIndicatorEnabled",
+        "PolarisShortDramaEnabled",
+        "PolarisFeaturesViewCountEnabled",
+        "PolarisSEOIsCrawler",
+        "PolarisThreadsStyleCommentsEnabled",
+        "PolarisReelsRecoDebugOverlayEnabled",
+    ],
+    "PolarisProfileReelsTabContentQuery": [
+        "PolarisProductTagIndicatorEnabled",
+        "PolarisFeaturesViewCountEnabled",
+        "PolarisShortDramaEnabled",
+    ],
+    "PolarisProfileReelsTabContentQuery_connection": [
+        "PolarisProductTagIndicatorEnabled",
+        "PolarisFeaturesViewCountEnabled",
+        "PolarisShortDramaEnabled",
+    ],
+    "PolarisPostRootQuery": [
+        "PolarisAdDebugToolEnabled",
+        "PolarisFeaturesViewCountEnabled",
+        "PolarisLegalReportEnabled",
+        "PolarisLinksInMediaEnabled",
+        "PolarisMultiCaptionCarouselEnabled",
+        "PolarisProductTagIndicatorEnabled",
+        "PolarisShortDramaEnabled",
+        "PolarisThreadsStyleCommentsEnabled",
+    ],
+}
+
+
+@dataclass(frozen=True)
+class HttpResponse:
+    status_code: int
+    headers: dict[str, str]
+    text: str
+    cookies: dict[str, str]
+
+
+class HttpTransport(Protocol):
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        cookies: dict[str, str],
+        params: dict[str, str] | None = None,
+        data: dict[str, str] | None = None,
+    ) -> HttpResponse: ...
+
+
+class CurlCffiTransport:
+    """Default production HTTP transport using curl_cffi Firefox impersonation."""
+
+    def __init__(self, *, impersonate: str = "firefox", timeout: float = 30.0) -> None:
+        self._impersonate = impersonate
+        self._timeout = timeout
+        self._session: AsyncSession | None = None
+
+    def _get_session(self) -> AsyncSession:
+        if self._session is None:
+            self._session = AsyncSession(
+                impersonate=self._impersonate,
+                allow_redirects=False,
+                timeout=self._timeout,
+            )
+        return self._session
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        cookies: dict[str, str],
+        params: dict[str, str] | None = None,
+        data: dict[str, str] | None = None,
+    ) -> HttpResponse:
+        session = self._get_session()
+        resp = await session.request(
+            method,
+            url,
+            headers=headers,
+            cookies=cookies,
+            params=params,
+            data=data,
+            allow_redirects=False,
+            timeout=self._timeout,
+        )
+        return HttpResponse(
+            status_code=int(resp.status_code),
+            headers={str(k): str(v) for k, v in resp.headers.items()},
+            text=resp.text,
+            cookies={str(k): str(v) for k, v in resp.cookies.items()},
+        )
+
+    async def aclose(self) -> None:
+        if self._session is not None:
+            session = self._session
+            self._session = None
+            await session.close()
+
+
+@dataclass(frozen=True)
+class ProfileInfo:
+    user_id: str
+    username: str
+    media_count: int
+    is_private: bool
+    followed_by_viewer: bool
+
+
+@dataclass(frozen=True)
+class FeedPage:
+    items: list[MediaItem]
+    next_max_id: str | None
+    more_available: bool
+
+
+def _get_header(headers: dict[str, str], name: str) -> str | None:
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target:
+            return value
+    return None
+
+
+def _parse_json_dict(text: str, content_type: str) -> dict[str, Any] | None:
+    ctype = content_type.lower()
+    if "json" not in ctype and "javascript" not in ctype:
+        return None
+    cleaned = text.lstrip()
+    if cleaned.startswith("for (;;);"):
+        cleaned = cleaned[len("for (;;);") :].lstrip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, TypeError):
+        pass
+    # Instagram GraphQL may stream newline-delimited JSON chunks; parse the primary envelope.
+    first_line = cleaned.splitlines()[0].strip()
+    if not first_line:
+        return None
+    try:
+        parsed = json.loads(first_line)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+class InstagramClient:
+    """Async Instagram Polaris GraphQL client backed by a Firefox session cookie jar."""
+
+    WEB_APP_ID = "936619743392459"
+    ASBD_ID = "129477"
+    BASE_URL = "https://www.instagram.com"
+    GRAPHQL_URL = f"{BASE_URL}/api/graphql"
+    _PRIMARY_UNSAVE_OP = "PolarisAPIUnsavePostMutation"
+    _FALLBACK_UNSAVE_OP = "usePolarisSaveMediaUnsaveMutation"
+
+    def __init__(
+        self,
+        session: SessionCookies,
+        transport: HttpTransport | None = None,
+        *,
+        discover_cdn_ops: bool | None = None,
+    ) -> None:
+        self._cookies: dict[str, str] = dict(session.cookies)
+        self._ds_user_id: str = str(self._cookies.get("ds_user_id") or "")
+        self._transport: HttpTransport = (
+            transport if transport is not None else CurlCffiTransport()
+        )
+        # Enable live static-CDN Relay op discovery for real transport by default; skip in mock tests unless enabled.
+        self._discover_cdn_ops: bool = (
+            (transport is None) if discover_cdn_ops is None else discover_cdn_ops
+        )
+        self._ops: dict[str, str] = dict(DEFAULT_RELAY_OPS)
+        self._providers: dict[str, list[str]] = {
+            k: list(v) for k, v in DEFAULT_RELAY_PROVIDERS.items()
+        }
+        self._lsd: str = ""
+        self._fb_dtsg: str = ""
+        self._bootstrapped_paths: set[str] = set()
+        self._user_id_to_username: dict[str, str] = {}
+        self._unsave_op_name: str = self._PRIMARY_UNSAVE_OP
+
+    def set_target_username(self, user_id: str, username: str) -> None:
+        """Register username for a user_id (needed for resumed/verify-only runs)."""
+        if user_id and username:
+            self._user_id_to_username[str(user_id)] = username
+
+    def _build_html_headers(self) -> dict[str, str]:
+        return {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+    def _build_graphql_headers(self, op_name: str, referer: str | None = None) -> dict[str, str]:
+        headers = {
+            "X-IG-App-ID": self.WEB_APP_ID,
+            "X-ASBD-ID": self.ASBD_ID,
+            "X-CSRFToken": self._cookies.get("csrftoken", ""),
+            "X-FB-Friendly-Name": op_name,
+            "Origin": self.BASE_URL,
+            "Referer": referer or f"{self.BASE_URL}/",
+            "Accept": "*/*",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        }
+        if self._lsd:
+            headers["X-FB-LSD"] = self._lsd
+        return headers
+
+    def _rotate_cookies(self, resp: HttpResponse) -> None:
+        new_csrf = resp.cookies.get("csrftoken")
+        if new_csrf:
+            self._cookies["csrftoken"] = new_csrf
+
+    async def _send_raw(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        params: dict[str, str] | None = None,
+        data: dict[str, str] | None = None,
+        send_cookies: bool = True,
+    ) -> HttpResponse:
+        try:
+            resp = await self._transport.request(
+                method,
+                url,
+                headers=headers,
+                cookies=dict(self._cookies) if send_cookies else {},
+                params=params,
+                data=data,
+            )
+        except InstagramSafetyAbort:
+            raise
+        except Exception as exc:
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                f"Błąd połączenia sieciowego z Instagramem: {exc}",
+                retryable_read=False,
+            ) from exc
+
+        if send_cookies:
+            self._rotate_cookies(resp)
+        return resp
+
+    def _classify_or_parse(self, resp: HttpResponse) -> dict[str, Any]:
+        content_type = _get_header(resp.headers, "content-type") or ""
+        location = _get_header(resp.headers, "location")
+        body = _parse_json_dict(resp.text, content_type)
+        err = classify_response_error(resp.status_code, body, content_type, location)
+        if err is not None:
+            raise err
+        assert body is not None
+        return body
+
+    async def _discover_ops_from_html(self, html: str) -> None:
+        if not self._discover_cdn_ops:
+            return
+        js_urls = sorted(
+            {u.replace("\\/", "/") for u in _CDN_JS_RE.findall(html)}
+        )
+        if not js_urls:
+            return
+
+        sem = asyncio.Semaphore(8)
+
+        async def _scan(url: str) -> None:
+            async with sem:
+                try:
+                    resp = await self._send_raw(
+                        "GET",
+                        url,
+                        headers={"Accept": "*/*"},
+                        send_cookies=False,
+                    )
+                except Exception:
+                    return
+                if resp.status_code != 200 or not resp.text:
+                    return
+                for name, doc_id in _OP_RE.findall(resp.text):
+                    if name in self._ops:
+                        self._ops[name] = doc_id
+                for name, deps_raw in _GRAPHQL_DEPS_RE.findall(resp.text):
+                    if name in self._ops:
+                        pvs = sorted(set(_RELAY_PROVIDER_RE.findall(deps_raw)))
+                        if pvs:
+                            self._providers[name] = pvs
+
+        await asyncio.gather(*(_scan(u) for u in js_urls[:25]))
+
+    async def _bootstrap_html(self, path: str) -> tuple[str, str | None]:
+        """Fetch an Instagram HTML page to extract live lsd/fb_dtsg tokens and optional profile_id."""
+        url = f"{self.BASE_URL}{path}"
+        resp = await self._send_raw("GET", url, headers=self._build_html_headers())
+
+        if 300 <= resp.status_code < 400:
+            location = _get_header(resp.headers, "location")
+            err = classify_response_error(resp.status_code, None, "", location)
+            if err is not None:
+                raise err
+
+        if resp.status_code == 404:
+            content_type = _get_header(resp.headers, "content-type") or ""
+            body = _parse_json_dict(resp.text, content_type)
+            if body is not None:
+                err = classify_response_error(resp.status_code, body, content_type, None)
+                if err is not None and err.code in _SECURITY_ABORT_CODES:
+                    raise err
+            return resp.text, None
+
+        if resp.status_code == 429:
+            raise InstagramSafetyAbort(
+                AbortCode.RATE_LIMITED,
+                "Instagram ograniczył liczbę zapytań (HTTP 429).",
+                retryable_read=True,
+            )
+
+        if resp.status_code >= 400:
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                f"Instagram zwrócił błąd strony (HTTP {resp.status_code}) dla {path}.",
+                retryable_read=False,
+            )
+
+        html = resp.text
+        if 'class="no-js not-logged-in' in html and '"DTSGInitialData"' not in html:
+            raise InstagramSafetyAbort(
+                AbortCode.SESSION_EXPIRED,
+                "Sesja Instagrama wygasła lub nie jest zalogowana w Firefoxie.",
+                retryable_read=False,
+            )
+
+        m_lsd = _LSD_RE.search(html)
+        if m_lsd:
+            self._lsd = m_lsd.group(1)
+        m_dtsg = _DTSG_RE.search(html)
+        if m_dtsg:
+            self._fb_dtsg = m_dtsg.group(1)
+
+        if path not in self._bootstrapped_paths:
+            self._bootstrapped_paths.add(path)
+            await self._discover_ops_from_html(html)
+
+        m_pid = _PROFILE_ID_RE.search(html)
+        return html, (m_pid.group(1) if m_pid else None)
+
+    async def _ensure_tokens(self) -> None:
+        if self._lsd and self._fb_dtsg:
+            return
+        await self._bootstrap_html("/")
+
+    def _with_relay_providers(self, op_name: str, variables: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(variables)
+        for pv in self._providers.get(op_name, ()):
+            key = f"__relay_internal__pv__{pv}relayprovider"
+            merged.setdefault(key, False)
+        return merged
+
+    async def _post_graphql(
+        self,
+        op_name: str,
+        variables: dict[str, Any],
+        *,
+        referer: str | None = None,
+    ) -> dict[str, Any]:
+        await self._ensure_tokens()
+        doc_id = self._ops[op_name]
+        merged_vars = self._with_relay_providers(op_name, variables)
+        payload: dict[str, str] = {
+            "av": self._ds_user_id,
+            "__user": "0",
+            "__a": "1",
+            "lsd": self._lsd,
+            "fb_dtsg": self._fb_dtsg,
+            "doc_id": doc_id,
+            "variables": json.dumps(merged_vars, separators=(",", ":")),
+        }
+        resp = await self._send_raw(
+            "POST",
+            self.GRAPHQL_URL,
+            headers=self._build_graphql_headers(op_name, referer=referer),
+            data=payload,
+        )
+        return self._classify_or_parse(resp)
+
+    def _parse_media_item(
+        self,
+        node: Any,
+        *,
+        from_clips_endpoint: bool = False,
+        require_saved_flag: bool = True,
+    ) -> MediaItem:
+        if not isinstance(node, dict):
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                "Odpowiedź Instagrama zawiera nieprawidłowy obiekt posta/rolki.",
+                retryable_read=False,
+            )
+
+        has_saved_key = "has_viewer_saved" in node
+        if require_saved_flag and not has_saved_key:
+            raise InstagramSafetyAbort(
+                AbortCode.SCHEMA_MISSING_SAVED_FLAG,
+                "Odpowiedź Instagrama nie zawiera pola 'has_viewer_saved' — przerwano, aby uniknąć fałszywego wyniku 0 zapisanych treści.",
+                retryable_read=False,
+            )
+
+        if has_saved_key:
+            raw_saved = node["has_viewer_saved"]
+            if raw_saved is not None and not isinstance(raw_saved, bool):
+                raise InstagramSafetyAbort(
+                    AbortCode.SCHEMA_MISSING_SAVED_FLAG,
+                    "Pole 'has_viewer_saved' ma nieoczekiwany typ — przerwano, aby uniknąć fałszywego wyniku.",
+                    retryable_read=False,
+                )
+            has_viewer_saved: bool | None = raw_saved is True
+        else:
+            has_viewer_saved = None
+
+        raw_pk = node.get("pk")
+        if raw_pk is not None and str(raw_pk) != "":
+            media_pk = str(raw_pk)
+        else:
+            raw_id = str(node.get("id") or "")
+            media_pk = raw_id.split("_", 1)[0] if raw_id else ""
+
+        code = str(node.get("code") or "")
+        if not media_pk or not code:
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                "Odpowiedź Instagrama zawiera niekompletny obiekt posta/rolki (brak pk lub code).",
+                retryable_read=False,
+            )
+
+        product_type = str(node.get("product_type") or "").lower()
+        is_reel = product_type == "clips" or (from_clips_endpoint and not product_type)
+        kind = MediaKind.REEL if is_reel else MediaKind.POST
+        url = (
+            f"{self.BASE_URL}/reel/{code}/"
+            if kind == MediaKind.REEL
+            else f"{self.BASE_URL}/p/{code}/"
+        )
+        return MediaItem(
+            media_pk=media_pk,
+            code=code,
+            kind=kind,
+            url=url,
+            has_viewer_saved=has_viewer_saved,
+        )
+
+    async def verify_session(self) -> tuple[str, str]:
+        if not self._ds_user_id:
+            raise InstagramSafetyAbort(
+                AbortCode.SESSION_EXPIRED,
+                "Brak ciasteczka ds_user_id w aktywnej sesji Firefoxa.",
+                retryable_read=False,
+            )
+        body = await self._post_graphql(
+            "PolarisProfilePageContentQuery",
+            {"id": self._ds_user_id, "enable_integrity_filters": True},
+        )
+        data = body.get("data")
+        user = data.get("user") if isinstance(data, dict) else None
+        if not isinstance(user, dict) or not user.get("username"):
+            raise InstagramSafetyAbort(
+                AbortCode.SESSION_EXPIRED,
+                "Instagram nie potwierdził aktywnej sesji użytkownika.",
+                retryable_read=False,
+            )
+        user_id = str(user.get("pk") or user.get("id") or self._ds_user_id)
+        username = str(user["username"])
+        return user_id, username
+
+    async def get_profile(self, username: str) -> ProfileInfo:
+        _html, profile_id = await self._bootstrap_html(f"/{username}/")
+        if not profile_id:
+            raise InstagramSafetyAbort(
+                AbortCode.PROFILE_NOT_FOUND,
+                f"Nie znaleziono profilu Instagrama '@{username}'.",
+                retryable_read=False,
+            )
+
+        body = await self._post_graphql(
+            "PolarisProfilePageContentQuery",
+            {"id": profile_id, "enable_integrity_filters": True},
+            referer=f"{self.BASE_URL}/{username}/",
+        )
+        data = body.get("data")
+        user = data.get("user") if isinstance(data, dict) else None
+        if not isinstance(user, dict) or not (user.get("pk") or user.get("id")):
+            raise InstagramSafetyAbort(
+                AbortCode.PROFILE_NOT_FOUND,
+                f"Nie znaleziono profilu Instagrama '@{username}'.",
+                retryable_read=False,
+            )
+
+        user_id = str(user.get("pk") or user.get("id") or profile_id)
+        resolved_username = str(user.get("username") or username)
+        friendship = user.get("friendship_status")
+        followed_by_viewer = (
+            bool(friendship.get("following", False))
+            if isinstance(friendship, dict)
+            else bool(user.get("followed_by_viewer", False))
+        )
+        timeline = user.get("edge_owner_to_timeline_media")
+        if isinstance(timeline, dict) and timeline.get("count") is not None:
+            media_count = int(timeline["count"])
+        else:
+            media_count = int(user.get("media_count") or 0)
+
+        self._user_id_to_username[user_id] = resolved_username
+        return ProfileInfo(
+            user_id=user_id,
+            username=resolved_username,
+            media_count=media_count,
+            is_private=bool(user.get("is_private", False)),
+            followed_by_viewer=followed_by_viewer,
+        )
+
+    async def fetch_posts_page(
+        self,
+        user_id: str,
+        max_id: str | None = None,
+        count: int = 33,
+        username: str | None = None,
+    ) -> FeedPage:
+        target_username = username or self._user_id_to_username.get(str(user_id))
+        if not target_username:
+            # Resolve username via PolarisProfilePageContentQuery if only user_id was supplied.
+            prof_body = await self._post_graphql(
+                "PolarisProfilePageContentQuery",
+                {"id": str(user_id), "enable_integrity_filters": True},
+            )
+            user_obj = (prof_body.get("data") or {}).get("user") or {}
+            target_username = str(user_obj.get("username") or "")
+            if not target_username:
+                raise InstagramSafetyAbort(
+                    AbortCode.PROFILE_NOT_FOUND,
+                    f"Nie udało się ustalić nazwy użytkownika dla ID {user_id}.",
+                    retryable_read=False,
+                )
+            self._user_id_to_username[str(user_id)] = target_username
+
+        base_data = {
+            "count": count,
+            "include_reel_media_seen_timestamp": True,
+            "include_relationship_info": True,
+            "latest_besties_reel_media": True,
+            "latest_reel_media": True,
+        }
+        referer = f"{self.BASE_URL}/{target_username}/"
+        if max_id is None:
+            body = await self._post_graphql(
+                "PolarisProfilePostsQuery",
+                {"data": base_data, "username": target_username},
+                referer=referer,
+            )
+        else:
+            body = await self._post_graphql(
+                "PolarisProfilePostsTabContentQuery_connection",
+                {
+                    "after": max_id,
+                    "before": None,
+                    "data": base_data,
+                    "first": count,
+                    "last": None,
+                    "username": target_username,
+                    "include_multi_captions": False,
+                    "pass_links_in_media_enabled": False,
+                    "pass_product_tag_indicator_enabled": False,
+                },
+                referer=referer,
+            )
+
+        data = body.get("data")
+        conn = (
+            data.get("xdt_api__v1__feed__user_timeline_graphql_connection")
+            if isinstance(data, dict)
+            else None
+        )
+        if not isinstance(conn, dict):
+            return FeedPage(items=[], next_max_id=None, more_available=False)
+
+        edges = conn.get("edges")
+        items: list[MediaItem] = []
+        if isinstance(edges, list):
+            for edge in edges:
+                node = edge.get("node", edge) if isinstance(edge, dict) else edge
+                items.append(
+                    self._parse_media_item(
+                        node,
+                        from_clips_endpoint=False,
+                        require_saved_flag=True,
+                    )
+                )
+
+        page_info = conn.get("page_info") if isinstance(conn.get("page_info"), dict) else {}
+        more_available = bool(page_info.get("has_next_page", False))
+        raw_next = page_info.get("end_cursor")
+        next_max_id = str(raw_next) if raw_next is not None and str(raw_next) != "" else None
+        return FeedPage(
+            items=items,
+            next_max_id=next_max_id,
+            more_available=more_available,
+        )
+
+    async def fetch_reels_page(
+        self,
+        user_id: str,
+        max_id: str | None = None,
+        page_size: int = 12,
+    ) -> FeedPage:
+        target_username = self._user_id_to_username.get(str(user_id))
+        referer = (
+            f"{self.BASE_URL}/{target_username}/reels/"
+            if target_username
+            else f"{self.BASE_URL}/"
+        )
+        base_data = {
+            "include_feed_video": True,
+            "page_size": page_size,
+            "target_user_id": str(user_id),
+        }
+        if max_id is None:
+            body = await self._post_graphql(
+                "PolarisProfileReelsTabContentQuery",
+                {
+                    "after": None,
+                    "data": base_data,
+                    "first": page_size,
+                    "user_id": str(user_id),
+                },
+                referer=referer,
+            )
+        else:
+            body = await self._post_graphql(
+                "PolarisProfileReelsTabContentQuery_connection",
+                {
+                    "after": max_id,
+                    "data": base_data,
+                    "first": page_size,
+                    "id": str(user_id),
+                    "showProductTagBadge": False,
+                },
+                referer=referer,
+            )
+
+        data = body.get("data")
+        conn: dict[str, Any] | None = None
+        if isinstance(data, dict):
+            user_holder = data.get("fetch__XDTUserDict") or data.get("node")
+            if isinstance(user_holder, dict) and isinstance(
+                user_holder.get("clips_connection"), dict
+            ):
+                conn = user_holder["clips_connection"]
+            elif isinstance(data.get("xdt_api__v1__clips__user__connection_v2"), dict):
+                conn = data["xdt_api__v1__clips__user__connection_v2"]
+
+        if not isinstance(conn, dict):
+            return FeedPage(items=[], next_max_id=None, more_available=False)
+
+        edges = conn.get("edges")
+        items: list[MediaItem] = []
+        if isinstance(edges, list):
+            for edge in edges:
+                node = edge.get("node", edge) if isinstance(edge, dict) else edge
+                media = (
+                    node.get("media", node)
+                    if isinstance(node, dict) and isinstance(node.get("media"), dict)
+                    else node
+                )
+                items.append(
+                    self._parse_media_item(
+                        media,
+                        from_clips_endpoint=True,
+                        require_saved_flag=False,
+                    )
+                )
+
+        page_info = conn.get("page_info") if isinstance(conn.get("page_info"), dict) else {}
+        more_available = bool(page_info.get("has_next_page", False))
+        raw_next = page_info.get("end_cursor")
+        next_max_id = str(raw_next) if raw_next is not None and str(raw_next) != "" else None
+        return FeedPage(
+            items=items,
+            next_max_id=next_max_id,
+            more_available=more_available,
+        )
+
+    async def fetch_media_saved_status(self, code: str) -> bool:
+        """Read-only lookup of has_viewer_saved for a Reels-only clip absent from the main grid."""
+        body = await self._post_graphql(
+            "PolarisPostRootQuery",
+            {"shortcode": code, "include_longform_landscape_cover": False},
+            referer=f"{self.BASE_URL}/reel/{code}/",
+        )
+        data = body.get("data")
+        info = (
+            data.get("xdt_api__v1__media__shortcode__web_info")
+            if isinstance(data, dict)
+            else None
+        )
+        items = info.get("items") if isinstance(info, dict) else None
+        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                f"Nie udało się odczytać szczegółów rolki/posta '{code}'.",
+                retryable_read=False,
+            )
+        media = items[0]
+        if "has_viewer_saved" not in media:
+            raise InstagramSafetyAbort(
+                AbortCode.SCHEMA_MISSING_SAVED_FLAG,
+                "Odpowiedź szczegółów rolki nie zawiera pola 'has_viewer_saved' — przerwano dla bezpieczeństwa wyniku.",
+                retryable_read=False,
+            )
+        return media["has_viewer_saved"] is True
+
+    async def unsave_media(self, media_pk: str) -> None:
+        variables = {"input": {"media_id": str(media_pk)}}
+        try:
+            body = await self._post_graphql(self._unsave_op_name, variables)
+        except InstagramSafetyAbort as exc:
+            if (
+                exc.code not in _SECURITY_ABORT_CODES
+                and self._unsave_op_name == self._PRIMARY_UNSAVE_OP
+            ):
+                body = await self._post_graphql(self._FALLBACK_UNSAVE_OP, variables)
+                self._unsave_op_name = self._FALLBACK_UNSAVE_OP
+            else:
+                raise
+
+        data = body.get("data")
+        unsave_res = data.get("xig_media_unsave") if isinstance(data, dict) else None
+        if not isinstance(unsave_res, dict):
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                f"Nieoczekiwana odpowiedź mutacji odzapisu dla media_pk={media_pk}.",
+                retryable_read=False,
+            )
+
+    async def aclose(self) -> None:
+        try:
+            aclose_fn = getattr(self._transport, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+        finally:
+            self._cookies.clear()
+            self._lsd = ""
+            self._fb_dtsg = ""

@@ -1,0 +1,203 @@
+"""Shared Pydantic v2 domain models and enums for the Instagram Unsave backend."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class MediaKind(str, Enum):
+    POST = "post"
+    REEL = "reel"
+
+
+class RunStatus(str, Enum):
+    RUNNING = "running"
+    SUCCESS = "success"
+    PARTIAL_SUCCESS = "partial_success"
+    FAILED = "failed"
+
+
+class RunPhase(str, Enum):
+    INITIALIZING = "initializing"
+    SCANNING_POSTS = "scanning_posts"
+    SCANNING_REELS = "scanning_reels"
+    COOLDOWN = "cooldown"
+    VERIFYING = "verifying"
+    COMPLETED = "completed"
+    ABORTED = "aborted"
+
+
+class ItemStatus(str, Enum):
+    UNSAVED_VERIFIED = "unsaved_verified"
+    UNSAVED_UNVERIFIED = "unsaved_unverified"
+    STILL_SAVED = "still_saved"
+    UNSAVE_FAILED = "unsave_failed"
+    DETECTED_NOT_ATTEMPTED = "detected_not_attempted"
+
+
+class SafetyPresetName(str, Enum):
+    CONSERVATIVE = "conservative"
+    BALANCED = "balanced"
+
+
+class VerificationStatus(str, Enum):
+    PENDING = "pending"
+    COMPLETED = "completed"
+    SKIPPED_DISABLED = "skipped_disabled"
+    SKIPPED_ABORT = "skipped_abort"
+    FAILED = "failed"
+
+
+class AbortCode(str, Enum):
+    RATE_LIMITED = "RATE_LIMITED"
+    CHECKPOINT_REQUIRED = "CHECKPOINT_REQUIRED"
+    CHALLENGE_REQUIRED = "CHALLENGE_REQUIRED"
+    SESSION_EXPIRED = "SESSION_EXPIRED"
+    FEEDBACK_REQUIRED = "FEEDBACK_REQUIRED"
+    SENTRY_BLOCK = "SENTRY_BLOCK"
+    LOGIN_REDIRECT = "LOGIN_REDIRECT"
+    PROFILE_NOT_FOUND = "PROFILE_NOT_FOUND"
+    PROFILE_PRIVATE = "PROFILE_PRIVATE"
+    SCHEMA_MISSING_SAVED_FLAG = "SCHEMA_MISSING_SAVED_FLAG"
+    NETWORK_ERROR = "NETWORK_ERROR"
+    USER_CANCELLED = "USER_CANCELLED"
+    VERIFICATION_FAILED = "VERIFICATION_FAILED"
+
+
+class FirefoxProfileInfo(BaseModel):
+    name: str
+    path: str
+    is_default: bool = False
+    containers: list[str] = Field(default_factory=list)
+
+
+class SessionCookies(BaseModel):
+    cookies: dict[str, str]
+    profile_name: str
+    container: str | None = None
+    profile_path: str | None = None
+
+    def _masked_cookies(self) -> dict[str, str]:
+        return {key: "***" for key in sorted(self.cookies.keys())}
+
+    def __repr_args__(self) -> list[tuple[str | None, Any]]:
+        return [
+            ("profile_name", self.profile_name),
+            ("container", self.container),
+            ("profile_path", self.profile_path),
+            ("cookies", self._masked_cookies()),
+        ]
+
+    def __repr__(self) -> str:
+        return (
+            f"SessionCookies(profile_name={self.profile_name!r}, "
+            f"container={self.container!r}, "
+            f"cookies={self._masked_cookies()!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
+class SessionVerifyRequest(BaseModel):
+    profile: str | None = None
+    container: str | None = None
+
+
+class SessionSummary(BaseModel):
+    valid: bool
+    user_id: str | None = None
+    username: str | None = None
+    profile_name: str | None = None
+    container: str | None = None
+    error: str | None = None
+
+
+class MediaItem(BaseModel):
+    media_pk: str
+    code: str
+    kind: MediaKind
+    url: str
+    has_viewer_saved: bool | None
+
+
+class SavedItemRecord(BaseModel):
+    media_pk: str
+    code: str
+    kind: MediaKind
+    url: str
+    initial_saved: bool = True
+    current_saved: bool = False
+    status: ItemStatus
+    error_reason: str | None = None
+
+
+class CountBreakdown(BaseModel):
+    total: int = 0
+    posts: int = 0
+    reels: int = 0
+
+
+class VerificationReport(BaseModel):
+    status: VerificationStatus = VerificationStatus.PENDING
+    verified_saved: CountBreakdown | None = None
+    scanned_posts: int = 0
+    scanned_reels: int = 0
+    discrepancy_urls: list[str] = Field(default_factory=list)
+    error: str | None = None
+    verified_at: str | None = None
+
+
+class RunCreateRequest(BaseModel):
+    target_username: str
+    profile: str | None = None
+    container: str | None = None
+    safety_preset: SafetyPresetName = SafetyPresetName.CONSERVATIVE
+    verify_after: bool = True
+
+
+class RunReport(BaseModel):
+    run_id: str
+    target_username: str
+    target_user_id: str | None = None
+    status: RunStatus
+    phase: RunPhase
+    safety_preset: SafetyPresetName
+    verify_after: bool = True
+    scanned_posts: int = 0
+    scanned_reels: int = 0
+    initial_saved: CountBreakdown = Field(default_factory=CountBreakdown)
+    current_saved: CountBreakdown = Field(default_factory=CountBreakdown)
+    unsaved_items: list[SavedItemRecord] = Field(default_factory=list)
+    remaining_items: list[SavedItemRecord] = Field(default_factory=list)
+    verification: VerificationReport = Field(default_factory=VerificationReport)
+    abort_code: AbortCode | None = None
+    abort_reason: str | None = None
+    resumable: bool = False
+    created_at: str = Field(default_factory=_utc_now_iso)
+    updated_at: str = Field(default_factory=_utc_now_iso)
+    finished_at: str | None = None
+
+
+class RunEvent(BaseModel):
+    run_id: str
+    event_type: str
+    phase: RunPhase
+    status: RunStatus
+    message: str = ""
+    scanned_posts: int = 0
+    scanned_reels: int = 0
+    detected_saved: int = 0
+    unsaved_count: int = 0
+    failed_count: int = 0
+    cooldown_seconds: float | None = None
+    report: RunReport | None = None
+    timestamp: str = Field(default_factory=_utc_now_iso)
