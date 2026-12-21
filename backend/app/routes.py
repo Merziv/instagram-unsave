@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sys
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from backend.app.firefox_cookies import CookieExtractionError
@@ -19,11 +22,21 @@ from backend.app.models import (
     SessionSummary,
     SessionVerifyRequest,
     ShutdownRequest,
+    UpdateApplyResult,
+    UpdateCheckResult,
+    UpdateStatus,
 )
 from backend.app.rate_limiter import InstagramSafetyAbort
 from backend.app.run_store import RunStore
-from backend.app.runtime_paths import get_github_repo, is_frozen
+from backend.app.runtime_paths import (
+    get_current_executable_path,
+    get_github_repo,
+    get_updates_dir,
+    is_frozen,
+)
+from backend.app.self_update import stage_windows_self_update
 from backend.app.unsave_service import ActiveRunConflictError, UnsaveService
+from backend.app.updater import UpdateError
 from backend.app.version import APP_VERSION
 
 _USERNAME_RE = re.compile(r"^[a-z0-9._]{1,30}$")
@@ -125,6 +138,153 @@ async def shutdown_app(
         service.request_stop_active()
     shutdown_callback()
     return {"shutting_down": True}
+
+
+@router.get("/update/check", response_model=UpdateCheckResult)
+async def check_for_update(request: Request) -> UpdateCheckResult:
+    updater = request.app.state.updater_service
+    return await updater.check_for_update()
+
+
+@router.post("/update/apply", response_model=UpdateApplyResult)
+async def apply_update(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> UpdateApplyResult:
+    service: UnsaveService = request.app.state.service
+    if service.has_active_run():
+        raise HTTPException(
+            status_code=409,
+            detail="Zatrzymaj aktywne skanowanie przed instalacją aktualizacji.",
+        )
+
+    if getattr(request.app.state, "update_staged", False):
+        raise HTTPException(
+            status_code=409,
+            detail="Aktualizacja została już przygotowana i aplikacja uruchamia się ponownie.",
+        )
+
+    update_lock: asyncio.Lock | None = getattr(request.app.state, "update_apply_lock", None)
+    if update_lock is not None and update_lock.locked():
+        raise HTTPException(
+            status_code=409,
+            detail="Aktualizacja jest już w toku.",
+        )
+
+    async with (update_lock if update_lock is not None else nullcontext()):
+        if getattr(request.app.state, "update_staged", False):
+            raise HTTPException(
+                status_code=409,
+                detail="Aktualizacja została już przygotowana i aplikacja uruchamia się ponownie.",
+            )
+
+        if service.has_active_run():
+            raise HTTPException(
+                status_code=409,
+                detail="Zatrzymaj aktywne skanowanie przed instalacją aktualizacji.",
+            )
+
+        updater = request.app.state.updater_service
+        check: UpdateCheckResult = await updater.check_for_update()
+
+        if check.status == UpdateStatus.ERROR:
+            raise HTTPException(
+                status_code=502,
+                detail=check.error or "Nie udało się sprawdzić aktualizacji.",
+            )
+
+        if check.status != UpdateStatus.UPDATE_AVAILABLE or not check.latest_version:
+            raise HTTPException(
+                status_code=400,
+                detail="Aplikacja jest już aktualna.",
+            )
+
+        current_exe_provider = getattr(
+            request.app.state,
+            "current_exe_provider",
+            get_current_executable_path,
+        )
+        current_exe = current_exe_provider() if callable(current_exe_provider) else None
+        if (
+            not check.can_self_update
+            or current_exe is None
+            or Path(current_exe).name.lower() in {"python.exe", "pythonw.exe"}
+        ):
+            return UpdateApplyResult(
+                status="manual_required",
+                target_version=check.latest_version,
+                message=(
+                    "Automatyczna aktualizacja działa tylko w wersji przenośnej (.exe). "
+                    "Pobierz nowe wydanie ręcznie z GitHuba."
+                ),
+                release_url=check.release_url,
+            )
+
+        version_dir_name = check.latest_version.strip()
+        if (
+            not version_dir_name
+            or version_dir_name in {".", ".."}
+            or "/" in version_dir_name
+            or "\\" in version_dir_name
+            or Path(version_dir_name).name != version_dir_name
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail="Nieprawidłowy numer wersji aktualizacji.",
+            )
+
+        configured_updates_dir = getattr(request.app.state, "updates_dir", None)
+        updates_dir = (
+            Path(configured_updates_dir)
+            if configured_updates_dir is not None
+            else get_updates_dir()
+        )
+
+        try:
+            staged = await updater.download_and_verify_update(
+                check,
+                updates_dir / version_dir_name,
+            )
+        except UpdateError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        if service.has_active_run():
+            raise HTTPException(
+                status_code=409,
+                detail="Zatrzymaj aktywne skanowanie przed instalacją aktualizacji.",
+            )
+
+        update_stager = getattr(
+            request.app.state,
+            "update_stager",
+            stage_windows_self_update,
+        )
+        try:
+            update_stager(Path(current_exe), Path(staged), updates_dir)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Nie udało się uruchomić instalatora aktualizacji: {exc}",
+            ) from exc
+
+        request.app.state.update_staged = True
+
+        shutdown_callback = getattr(request.app.state, "shutdown_callback", None)
+        if callable(shutdown_callback):
+            async def _trigger_shutdown() -> None:
+                shutdown_callback()
+
+            background_tasks.add_task(_trigger_shutdown)
+
+        return UpdateApplyResult(
+            status="updating",
+            target_version=check.latest_version,
+            message=(
+                f"Pobrano i zweryfikowano wersję v{check.latest_version}. "
+                "Aplikacja uruchomi się ponownie..."
+            ),
+            release_url=check.release_url,
+        )
 
 
 @router.get("/session/profiles", response_model=list[FirefoxProfileInfo])

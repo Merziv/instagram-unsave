@@ -1,10 +1,13 @@
 import type {
+  AppInfo,
   FirefoxProfileInfo,
   RunCreateRequest,
   RunEvent,
   RunReport,
   SessionSummary,
   SessionVerifyRequest,
+  UpdateApplyResult,
+  UpdateCheckResult,
 } from "./types";
 
 export class ApiError extends Error {
@@ -64,6 +67,26 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return (await response.json()) as T;
+}
+
+export async function getAppInfo(): Promise<AppInfo> {
+  return apiFetch<AppInfo>("/api/app/info");
+}
+
+export async function sendHeartbeat(): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>("/api/app/heartbeat", {
+    method: "POST",
+  });
+}
+
+export async function checkForUpdate(): Promise<UpdateCheckResult> {
+  return apiFetch<UpdateCheckResult>("/api/update/check");
+}
+
+export async function applyUpdate(): Promise<UpdateApplyResult> {
+  return apiFetch<UpdateApplyResult>("/api/update/apply", {
+    method: "POST",
+  });
 }
 
 export async function listProfiles(): Promise<FirefoxProfileInfo[]> {

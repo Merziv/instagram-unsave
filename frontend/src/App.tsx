@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 import {
+  applyUpdate,
+  checkForUpdate,
+  getAppInfo,
   getRun,
   listProfiles,
   listRuns,
   resumeRun,
+  sendHeartbeat,
   startRun,
   stopRun,
   subscribeRunEvents,
@@ -14,12 +18,15 @@ import { LiveProgress } from "./components/LiveProgress";
 import { ResultReport } from "./components/ResultReport";
 import { RunForm, type RunFormSubmitValues } from "./components/RunForm";
 import { SessionPanel } from "./components/SessionPanel";
+import { UpdateBanner } from "./components/UpdateBanner";
 import type {
+  AppInfo,
   FirefoxProfileInfo,
   RunEvent,
   RunReport,
   RunStatus,
   SessionSummary,
+  UpdateCheckResult,
 } from "./types";
 
 function getErrorMessage(error: unknown, fallback: string): string {
@@ -66,7 +73,19 @@ export default function App(): JSX.Element {
   const [runs, setRuns] = useState<RunReport[]>([]);
   const [selectedReport, setSelectedReport] = useState<RunReport | null>(null);
 
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [updateRestarting, setUpdateRestarting] = useState(false);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
+  const [errorDismissed, setErrorDismissed] = useState(false);
+
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  const checkSeqRef = useRef(0);
 
   const closeStream = useCallback(() => {
     if (unsubscribeRef.current) {
@@ -129,7 +148,43 @@ export default function App(): JSX.Element {
     [closeStream]
   );
 
+  const runUpdateCheck = useCallback(async (manual: boolean) => {
+    const seq = ++checkSeqRef.current;
+    if (manual) {
+      setDismissedVersion(null);
+      setErrorDismissed(false);
+      setUpdateMessage(null);
+    }
+    setUpdateError(null);
+    setCheckingUpdate(true);
+    try {
+      const result = await checkForUpdate();
+      if (!mountedRef.current || seq !== checkSeqRef.current) {
+        return;
+      }
+      setUpdateCheck(result);
+      if (manual && result.status === "up_to_date") {
+        const versionLabel = result.current_version
+          ? ` (v${result.current_version.replace(/^v/i, "")})`
+          : "";
+        setUpdateMessage(`Masz już najnowszą wersję aplikacji${versionLabel}.`);
+      }
+    } catch (error) {
+      if (!mountedRef.current || seq !== checkSeqRef.current) {
+        return;
+      }
+      setUpdateError(
+        getErrorMessage(error, "Nie udało się sprawdzić aktualizacji.")
+      );
+    } finally {
+      if (mountedRef.current && seq === checkSeqRef.current) {
+        setCheckingUpdate(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
 
     async function bootstrap() {
@@ -173,11 +228,39 @@ export default function App(): JSX.Element {
 
     void bootstrap();
 
+    void Promise.resolve(getAppInfo())
+      .then((info) => {
+        if (!cancelled && info && info.version) {
+          setAppInfo(info);
+        }
+      })
+      .catch(() => {
+        // Offline or dev backend without app info should never block usage.
+      });
+
+    void runUpdateCheck(false);
+
     return () => {
       cancelled = true;
+      mountedRef.current = false;
       closeStream();
     };
-  }, [attachToRun, closeStream]);
+  }, [attachToRun, closeStream, runUpdateCheck]);
+
+  useEffect(() => {
+    const ping = () => {
+      void Promise.resolve(sendHeartbeat()).catch(() => {
+        // Ignore transient network/shutdown errors from desktop heartbeat.
+      });
+    };
+
+    ping();
+    const timerId = window.setInterval(ping, 5000);
+
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, []);
 
   const handleProfileChange = (profileName: string) => {
     setSelectedProfile(profileName);
@@ -304,18 +387,116 @@ export default function App(): JSX.Element {
     }
   };
 
+  const handleApplyUpdate = async () => {
+    if (activeRun !== null || updatingApp || updateRestarting) {
+      return;
+    }
+    setUpdatingApp(true);
+    setUpdateError(null);
+    setUpdateMessage(null);
+    try {
+      const result = await applyUpdate();
+      if (!mountedRef.current) {
+        return;
+      }
+      setUpdateMessage(result.message);
+      if (result.status === "updating") {
+        setUpdateRestarting(true);
+      } else if (result.status === "manual_required") {
+        setUpdateCheck((prev) =>
+          prev
+            ? {
+                ...prev,
+                can_self_update: false,
+                release_url: result.release_url ?? prev.release_url,
+              }
+            : prev
+        );
+      }
+    } catch (error) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setUpdateError(
+        getErrorMessage(
+          error,
+          "Nie udało się pobrać lub zainstalować aktualizacji."
+        )
+      );
+    } finally {
+      if (mountedRef.current) {
+        setUpdatingApp(false);
+      }
+    }
+  };
+
+  const handleDismissUpdate = () => {
+    if (updatingApp || updateRestarting) {
+      return;
+    }
+    if (
+      updateCheck?.status === "update_available" &&
+      updateCheck.latest_version
+    ) {
+      setDismissedVersion(updateCheck.latest_version);
+    }
+    if (updateCheck?.status === "error") {
+      setErrorDismissed(true);
+    }
+    setUpdateError(null);
+    setUpdateMessage(null);
+  };
+
   const isBusy = activeRun !== null;
   const sessionInvalid = session !== null && !session.valid;
+  const isUpdateDismissed =
+    updateCheck?.status === "update_available" &&
+    updateCheck.latest_version !== null &&
+    dismissedVersion === updateCheck.latest_version;
+  const isErrorDismissed = updateCheck?.status === "error" && errorDismissed;
+  const visibleUpdateCheck =
+    isUpdateDismissed || isErrorDismissed ? null : updateCheck;
+  const isUpdatingOrRestarting = updatingApp || updateRestarting;
 
   return (
     <div className="app-shell">
       <header className="app-header">
-        <h1 className="app-title">Instagram Unsave</h1>
+        <div className="app-header-top">
+          <h1 className="app-title">Instagram Unsave</h1>
+          <div className="app-version-bar">
+            {appInfo && (
+              <span className="version-badge" data-testid="app-version-badge">
+                v{appInfo.version.replace(/^v/i, "")}
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={checkingUpdate || isUpdatingOrRestarting}
+              onClick={() => void runUpdateCheck(true)}
+            >
+              {checkingUpdate ? "Sprawdzanie..." : "Sprawdź aktualizacje"}
+            </button>
+          </div>
+        </div>
         <p className="app-subtitle">
           Lokalne narzędzie do bezpiecznego usuwania zapisanych postów i rolek
           wybranego użytkownika z wykorzystaniem aktywnej sesji Firefox.
         </p>
       </header>
+
+      <UpdateBanner
+        appInfo={appInfo}
+        updateCheck={visibleUpdateCheck}
+        checking={checkingUpdate}
+        updating={isUpdatingOrRestarting}
+        updateMessage={updateMessage}
+        updateError={updateError}
+        scanActive={isBusy}
+        onCheck={() => void runUpdateCheck(true)}
+        onApply={() => void handleApplyUpdate()}
+        onDismiss={handleDismissUpdate}
+      />
 
       <SessionPanel
         profiles={profiles}

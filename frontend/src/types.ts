@@ -136,3 +136,33 @@ export interface RunEvent {
   report: RunReport | null;
   timestamp?: string;
 }
+
+export interface AppInfo {
+  version: string;
+  github_repo: string;
+  is_frozen: boolean;
+  can_self_update: boolean;
+}
+
+export type UpdateStatus = "up_to_date" | "update_available" | "error";
+
+export interface UpdateCheckResult {
+  status: UpdateStatus;
+  current_version: string;
+  latest_version: string | null;
+  release_url: string | null;
+  release_notes: string | null;
+  asset_name: string | null;
+  asset_size: number | null;
+  download_url: string | null;
+  checksum_url: string | null;
+  can_self_update: boolean;
+  error: string | null;
+}
+
+export interface UpdateApplyResult {
+  status: "updating" | "manual_required";
+  target_version: string;
+  message: string;
+  release_url: string | null;
+}

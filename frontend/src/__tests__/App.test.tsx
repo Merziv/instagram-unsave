@@ -7,6 +7,10 @@ import * as api from "../api";
 import type { RunEvent, RunReport } from "../types";
 
 vi.mock("../api", () => ({
+  getAppInfo: vi.fn(),
+  sendHeartbeat: vi.fn(),
+  checkForUpdate: vi.fn(),
+  applyUpdate: vi.fn(),
   listProfiles: vi.fn(),
   verifySession: vi.fn(),
   startRun: vi.fn(),
@@ -99,6 +103,26 @@ function makeSuccessReport(overrides: Partial<RunReport> = {}): RunReport {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockedApi.getAppInfo.mockResolvedValue({
+    version: "0.1.0",
+    github_repo: "owner/instagram-unsave",
+    is_frozen: false,
+    can_self_update: false,
+  });
+  mockedApi.sendHeartbeat.mockResolvedValue({ ok: true });
+  mockedApi.checkForUpdate.mockResolvedValue({
+    status: "up_to_date",
+    current_version: "0.1.0",
+    latest_version: "0.1.0",
+    release_url: null,
+    release_notes: null,
+    asset_name: null,
+    asset_size: null,
+    download_url: null,
+    checksum_url: null,
+    can_self_update: false,
+    error: null,
+  });
   mockedApi.listProfiles.mockResolvedValue([
     {
       name: "default-release",
@@ -332,5 +356,177 @@ describe("App", () => {
     await waitFor(() => {
       expect(mockedApi.stopRun).toHaveBeenCalledWith("run-prev");
     });
+  });
+
+  it("displays version badge, sends periodic heartbeats, handles dismiss + manual update check, and applies only on click", async () => {
+    const user = userEvent.setup();
+    const intervalCallbacks: Array<() => void> = [];
+    const setIntervalSpy = vi
+      .spyOn(window, "setInterval")
+      .mockImplementation(((cb: TimerHandler) => {
+        if (typeof cb === "function") {
+          intervalCallbacks.push(cb as () => void);
+        }
+        return 42 as unknown as number;
+      }) as typeof window.setInterval);
+    const clearIntervalSpy = vi.spyOn(window, "clearInterval");
+
+    mockedApi.getAppInfo.mockResolvedValue({
+      version: "0.1.0",
+      github_repo: "owner/instagram-unsave",
+      is_frozen: true,
+      can_self_update: true,
+    });
+    mockedApi.checkForUpdate.mockResolvedValue({
+      status: "update_available",
+      current_version: "0.1.0",
+      latest_version: "0.2.0",
+      release_url: "https://github.com/owner/instagram-unsave/releases/tag/v0.2.0",
+      release_notes: "Nowe wydanie.",
+      asset_name: "InstagramUnsave-v0.2.0.exe",
+      asset_size: 12_000_000,
+      download_url: "https://example.com/app.exe",
+      checksum_url: "https://example.com/SHA256SUMS.txt",
+      can_self_update: true,
+      error: null,
+    });
+    mockedApi.applyUpdate.mockResolvedValue({
+      status: "updating",
+      target_version: "0.2.0",
+      message: "Pobrano i zweryfikowano wersję v0.2.0. Aplikacja uruchomi się ponownie...",
+      release_url: "https://github.com/owner/instagram-unsave/releases/tag/v0.2.0",
+    });
+
+    try {
+      const { unmount } = render(<App />);
+
+      expect(await screen.findByTestId("app-version-badge")).toHaveTextContent("v0.1.0");
+      expect(await screen.findByText(/Dostępna nowa wersja v0\.2\.0/i)).toBeInTheDocument();
+
+      // Never auto-applies update without explicit user click
+      expect(mockedApi.applyUpdate).not.toHaveBeenCalled();
+
+      // Heartbeat sent immediately on mount and registered at 5000ms interval
+      expect(mockedApi.sendHeartbeat).toHaveBeenCalledTimes(1);
+      expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 5000);
+      act(() => {
+        intervalCallbacks.forEach((cb) => cb());
+      });
+      expect(mockedApi.sendHeartbeat).toHaveBeenCalledTimes(2);
+
+      // Dismiss hides the banner for the session
+      await user.click(screen.getByRole("button", { name: /Później/i }));
+      expect(
+        screen.queryByText(/Dostępna nowa wersja v0\.2\.0/i)
+      ).not.toBeInTheDocument();
+
+      // Manual check clears dismissal and re-checks
+      await user.click(screen.getByRole("button", { name: /Sprawdź aktualizacje/i }));
+      await waitFor(() => {
+        expect(mockedApi.checkForUpdate).toHaveBeenCalledTimes(2);
+      });
+      expect(await screen.findByText(/Dostępna nowa wersja v0\.2\.0/i)).toBeInTheDocument();
+
+      // Explicit user click triggers applyUpdate and displays confirmation
+      await user.click(screen.getByRole("button", { name: /Pobierz i zaktualizuj/i }));
+      await waitFor(() => {
+        expect(mockedApi.applyUpdate).toHaveBeenCalledTimes(1);
+      });
+      expect(
+        await screen.findByText(
+          "Pobrano i zweryfikowano wersję v0.2.0. Aplikacja uruchomi się ponownie..."
+        )
+      ).toBeInTheDocument();
+
+      unmount();
+      expect(clearIntervalSpy).toHaveBeenCalledWith(42);
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
+
+  it("tolerates offline update/app-info/heartbeat failures without blocking Firefox session or scanning", async () => {
+    const user = userEvent.setup();
+    mockedApi.getAppInfo.mockRejectedValue(new Error("Offline app info"));
+    mockedApi.sendHeartbeat.mockRejectedValue(new Error("Heartbeat offline"));
+    mockedApi.checkForUpdate.mockRejectedValue(
+      new Error("Nie udało się połączyć z GitHub.")
+    );
+    mockedApi.verifySession.mockResolvedValue({
+      valid: true,
+      user_id: "123",
+      username: "offline_tester",
+      profile_name: "default-release",
+      container: null,
+      error: null,
+    });
+    mockedApi.startRun.mockResolvedValue(makeRunningReport());
+    mockedApi.subscribeRunEvents.mockReturnValue(vi.fn());
+
+    render(<App />);
+
+    // Subtle non-blocking error notice is shown
+    expect(
+      await screen.findByText(/Nie udało się połączyć z GitHub\./i)
+    ).toBeInTheDocument();
+
+    // Firefox profiles and session verification still work normally
+    const profileSelect = await screen.findByLabelText(/Profil Firefox/i);
+    expect(profileSelect).toHaveValue("default-release");
+
+    await user.click(screen.getByRole("button", { name: /Sprawdź sesję Firefox/i }));
+    expect(await screen.findByText(/@offline_tester/)).toBeInTheDocument();
+
+    // Starting a scan is NOT blocked by update failure
+    await user.type(screen.getByLabelText(/Konto docelowe/i), "target_user");
+    await user.click(screen.getByRole("button", { name: /Rozpocznij usuwanie/i }));
+    await waitFor(() => {
+      expect(mockedApi.startRun).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("disables Pobierz i zaktualizuj in App while a scan is actively running", async () => {
+    const user = userEvent.setup();
+    mockedApi.getAppInfo.mockResolvedValue({
+      version: "0.1.0",
+      github_repo: "owner/instagram-unsave",
+      is_frozen: true,
+      can_self_update: true,
+    });
+    mockedApi.checkForUpdate.mockResolvedValue({
+      status: "update_available",
+      current_version: "0.1.0",
+      latest_version: "0.2.0",
+      release_url: "https://github.com/owner/instagram-unsave/releases/tag/v0.2.0",
+      release_notes: null,
+      asset_name: "InstagramUnsave-v0.2.0.exe",
+      asset_size: 12_000_000,
+      download_url: "https://example.com/app.exe",
+      checksum_url: "https://example.com/SHA256SUMS.txt",
+      can_self_update: true,
+      error: null,
+    });
+    mockedApi.startRun.mockResolvedValue(makeRunningReport());
+    mockedApi.subscribeRunEvents.mockReturnValue(vi.fn());
+
+    render(<App />);
+
+    const applyBtn = await screen.findByRole("button", {
+      name: /Pobierz i zaktualizuj/i,
+    });
+    expect(applyBtn).toBeEnabled();
+
+    await user.type(screen.getByLabelText(/Konto docelowe/i), "target_user");
+    await user.click(screen.getByRole("button", { name: /Rozpocznij usuwanie/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Pobierz i zaktualizuj/i })
+      ).toBeDisabled();
+    });
+    expect(
+      screen.getByText(/Zatrzymaj skanowanie przed aktualizacją/i)
+    ).toBeInTheDocument();
   });
 });

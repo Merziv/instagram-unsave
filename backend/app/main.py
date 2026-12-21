@@ -23,8 +23,14 @@ from backend.app.models import (
 from backend.app.rate_limiter import SAFETY_PRESETS, RateGovernor
 from backend.app.routes import router
 from backend.app.run_store import RunStore
-from backend.app.runtime_paths import get_default_db_path, get_frontend_dist_dir
+from backend.app.runtime_paths import (
+    get_current_executable_path,
+    get_default_db_path,
+    get_frontend_dist_dir,
+)
+from backend.app.self_update import stage_windows_self_update
 from backend.app.unsave_service import UnsaveService
+from backend.app.updater import GitHubReleaseUpdater
 from backend.app.version import APP_VERSION
 
 _ALLOWED_ORIGINS = [
@@ -51,6 +57,9 @@ def create_app(
     shutdown_callback: Callable[[], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     updater_service: Any = None,
+    update_stager: Callable[[Path, Path, Path], Path] | None = None,
+    current_exe_provider: Callable[[], Path | None] | None = None,
+    updates_dir: Path | None = None,
 ) -> FastAPI:
     """Build and wire the localhost-only FastAPI application."""
     resolved_db = Path(db_path) if db_path is not None else get_default_db_path()
@@ -93,7 +102,18 @@ def create_app(
     application.state.governor_factory = resolved_governor_factory
     application.state.shutdown_callback = shutdown_callback
     application.state.on_heartbeat = on_heartbeat
-    application.state.updater_service = updater_service
+    application.state.updater_service = (
+        updater_service if updater_service is not None else GitHubReleaseUpdater()
+    )
+    application.state.update_stager = (
+        update_stager if update_stager is not None else stage_windows_self_update
+    )
+    application.state.current_exe_provider = (
+        current_exe_provider if current_exe_provider is not None else get_current_executable_path
+    )
+    application.state.updates_dir = Path(updates_dir) if updates_dir is not None else None
+    application.state.update_apply_lock = asyncio.Lock()
+    application.state.update_staged = False
 
     application.add_middleware(
         CORSMiddleware,

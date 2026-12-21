@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -212,3 +212,30 @@ class AppInfo(BaseModel):
 
 class ShutdownRequest(BaseModel):
     force: bool = False
+
+
+class UpdateStatus(str, Enum):
+    UP_TO_DATE = "up_to_date"
+    UPDATE_AVAILABLE = "update_available"
+    ERROR = "error"
+
+
+class UpdateCheckResult(BaseModel):
+    status: UpdateStatus
+    current_version: str
+    latest_version: str | None = None
+    release_url: str | None = None
+    release_notes: str | None = None
+    asset_name: str | None = None
+    asset_size: int | None = None
+    download_url: str | None = None
+    checksum_url: str | None = None
+    can_self_update: bool = False
+    error: str | None = None
+
+
+class UpdateApplyResult(BaseModel):
+    status: Literal["updating", "manual_required"]
+    target_version: str
+    message: str
+    release_url: str | None = None
