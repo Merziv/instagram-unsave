@@ -8,13 +8,54 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 from backend.app.models import AbortCode, SafetyPresetName
 
+T = TypeVar("T")
 WINDOW_SECONDS = 3600.0
 CooldownCallback = Callable[[float, str], Awaitable[None]]
+
+
+async def await_or_cancel(
+    coro: Awaitable[T],
+    cancel_event: asyncio.Event,
+    cancel_exc_factory: Callable[[], BaseException],
+    *,
+    extra_cancel_check: Callable[[], bool] | None = None,
+) -> T:
+    """Await *coro* while racing *cancel_event*; cleanly close/cancel *coro* on abort."""
+    if cancel_event.is_set() or (
+        extra_cancel_check is not None and extra_cancel_check()
+    ):
+        close_fn = getattr(coro, "close", None)
+        if callable(close_fn):
+            close_fn()
+        raise cancel_exc_factory()
+
+    work_task = asyncio.ensure_future(coro)
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {work_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done and not work_task.done():
+            work_task.cancel()
+            try:
+                await work_task
+            except asyncio.CancelledError:
+                pass
+            raise cancel_exc_factory()
+        return await work_task
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            try:
+                await cancel_task
+            except asyncio.CancelledError:
+                pass
 
 
 @dataclass(frozen=True)

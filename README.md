@@ -16,7 +16,7 @@ To run the app on Windows without installing Python or Node.js:
 3. Double-click `InstagramUnsave.exe`:
    - Starts the bundled FastAPI server on `127.0.0.1` using an ephemeral port.
    - Opens a centered `980×680` dark desktop window (DPI-normalized to the screen work area, with the bundled app icon) using Microsoft Edge, Google Chrome, or Brave in `--app` mode, falling back to your default browser.
-   - Automatically verifies your default Firefox Instagram session at startup and shows live session status in the top bar.
+   - Automatically verifies your default Firefox Instagram session at startup, displays live session status and your total saved-posts count in the top bar, and gradually builds an automatic local **Top autorzy w zapisanych** index in SQLite.
    - Stores run history and resumable checkpoints in `%LOCALAPPDATA%\InstagramUnsave\runs.db` (outside the executable folder, so updates preserve history; runs interrupted by a crash or forced close are automatically recovered as resumable on next launch).
    - Automatically stops the background server when you close the app window.
 
@@ -170,6 +170,15 @@ To protect your Instagram account when scanning large profiles:
 - **Resumable checkpoints:** Pagination cursors and seen media PKs are stored in local SQLite (`%LOCALAPPDATA%\InstagramUnsave\runs.db` in the packaged `.exe`, `data/runs.db` in source mode) so interrupted runs can be resumed via **Wznów od punktu zatrzymania** (blocked for safety-aborted runs).
 - **Single active run:** Only one scan can run at a time; concurrent start attempts return HTTP `409 Conflict`.
 - **Read-only post-run verification:** Controlled by **Weryfikuj wynik (read-only)** (enabled by default); re-scans posts and reels without write requests to confirm exact before/after counts and detect silent unsave failures, or run later via **Zweryfikuj ponownie (read-only)**.
+
+## Saved Counter & Automatic Local Index (Top Authors)
+
+- **Total saved counter:** During session verification, the app runs a single read-only GraphQL query (`PolarisProfileSavedTabContentQuery`) to display the total item count from **Wszystkie posty** next to the session pill in the top bar (best-effort on transient/schema errors; hard session/checkpoint signals still fail verification and pause background indexing).
+- **Automatic non-invasive local index:** Controlled by the **Auto-indeks** toggle in **Top autorzy w zapisanych** (stored per account in local SQLite, never storing cookies). Clicking any author chip fills **Konto docelowe** immediately; unsaving posts removes them from the local index right away.
+- **Hard background safety limits (enforced server-side):**
+  - `50` items/page, max `6` requests per batch (~300 items) with `4.0–7.5 s` random jitter between pages.
+  - Hard rolling cap of `30` requests per 24 hours (~1,500 items/day) and a `25 min` minimum gap between batches (waived only for the initial empty index).
+  - Runs automatically on startup and on a quiet randomized `2.5–3.5 h` interval while the app stays open and idle — immediately paused whenever a profile scan or app update starts, and paused for `24 h` (0 retries) on any rate-limit or account-security signal.
 
 ## Running Tests
 

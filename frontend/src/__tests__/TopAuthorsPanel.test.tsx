@@ -1,0 +1,95 @@
+import "@testing-library/jest-dom/vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { TopAuthorsPanel } from "../components/TopAuthorsPanel";
+import type { SavedIndexSummary } from "../types";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeSummary(
+  overrides: Partial<SavedIndexSummary> = {}
+): SavedIndexSummary {
+  return {
+    viewer_user_id: "99",
+    viewer_username: "logged_user",
+    total_saved_count: 26946,
+    indexed_count: 300,
+    indexed_posts: 210,
+    indexed_reels: 90,
+    coverage_percent: 1.1,
+    auto_enabled: true,
+    running: false,
+    tail_complete: false,
+    cursor_expired: false,
+    requests_last_24h: 6,
+    daily_limit: 30,
+    last_batch_at: "2026-12-21T17:00:00Z",
+    cooldown_until: null,
+    last_error: null,
+    top_authors: [
+      { username: "creator_a", total: 42, posts: 30, reels: 12 },
+      { username: "creator_b", total: 19, posts: 10, reels: 9 },
+    ],
+    ...overrides,
+  };
+}
+
+describe("TopAuthorsPanel", () => {
+  it("renders coverage, daily quota, clickable author chips, auto-index toggle, and no manual fetch button", async () => {
+    const user = userEvent.setup();
+    const onSelectAuthor = vi.fn();
+    const onToggleAuto = vi.fn();
+
+    render(
+      <TopAuthorsPanel
+        summary={makeSummary()}
+        disabled={false}
+        togglingAuto={false}
+        onSelectAuthor={onSelectAuthor}
+        onToggleAuto={onToggleAuto}
+      />
+    );
+
+    expect(screen.getByText(/Top autorzy w zapisanych/i)).toBeInTheDocument();
+    expect(screen.getByText(/300 \/ 26\s?946/)).toBeInTheDocument();
+    expect(screen.getByText(/1,1%/)).toBeInTheDocument();
+    expect(screen.getByText(/6\/30/)).toBeInTheDocument();
+
+    // No manual fetch button per user requirement
+    expect(
+      screen.queryByRole("button", { name: /Dociągnij/i })
+    ).not.toBeInTheDocument();
+
+    const authorBtn = screen.getByRole("button", { name: /@creator_a/i });
+    await user.click(authorBtn);
+    expect(onSelectAuthor).toHaveBeenCalledWith("creator_a");
+
+    const toggle = screen.getByRole("checkbox", { name: /Auto-indeks/i });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    expect(onToggleAuto).toHaveBeenCalledWith(false);
+  });
+
+  it("shows subtle running badge, cooldown note, and disables author selection while busy", () => {
+    render(
+      <TopAuthorsPanel
+        summary={makeSummary({
+          running: true,
+          cooldown_until: "2026-12-22T17:00:00Z",
+          last_error: "Limit 429 — pauza 24h.",
+        })}
+        disabled={true}
+        togglingAuto={false}
+        onSelectAuthor={vi.fn()}
+        onToggleAuto={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/dociąganie w tle/i)).toBeInTheDocument();
+    expect(screen.getByText(/Limit 429 — pauza 24h\./i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /@creator_a/i })).toBeDisabled();
+  });
+});

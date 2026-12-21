@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from backend.app.models import (
@@ -19,9 +20,13 @@ from backend.app.models import (
     RunReport,
     RunStatus,
     SafetyPresetName,
+    SavedAuthorStat,
+    SavedIndexItem,
+    SavedIndexSummary,
     SavedItemRecord,
     VerificationReport,
     VerificationStatus,
+    parse_utc_iso,
     utc_now_iso,
 )
 
@@ -54,6 +59,26 @@ class RunCheckpoint:
     reels_done: bool
     verify_after: bool
     safety_preset: SafetyPresetName
+
+
+@dataclass
+class SavedIndexStateRow:
+    viewer_user_id: str
+    viewer_username: str | None
+    total_saved_count: int | None
+    auto_enabled: bool
+    head_gap_cursor: str | None
+    tail_cursor: str | None
+    tail_complete: bool
+    cursor_expired: bool
+    last_batch_at: str | None
+    cooldown_until: str | None
+    last_error: str | None
+    updated_at: str
+
+
+def _resolve_utc_now(ts: str | None) -> datetime:
+    return parse_utc_iso(ts) or datetime.now(timezone.utc)
 
 
 class RunStore:
@@ -129,8 +154,57 @@ class RunStore:
                     PRIMARY KEY (run_id, media_pk),
                     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS saved_index_state (
+                    viewer_user_id TEXT PRIMARY KEY,
+                    viewer_username TEXT,
+                    total_saved_count INTEGER,
+                    auto_enabled INTEGER NOT NULL DEFAULT 1,
+                    head_gap_cursor TEXT,
+                    tail_cursor TEXT,
+                    tail_complete INTEGER NOT NULL DEFAULT 0,
+                    cursor_expired INTEGER NOT NULL DEFAULT 0,
+                    last_batch_at TEXT,
+                    cooldown_until TEXT,
+                    last_error TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS saved_index_items (
+                    viewer_user_id TEXT NOT NULL,
+                    media_pk TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    author_username TEXT NOT NULL,
+                    author_user_id TEXT,
+                    discovered_at TEXT NOT NULL,
+                    PRIMARY KEY (viewer_user_id, media_pk)
+                );
+
+                DROP INDEX IF EXISTS idx_saved_index_items_author;
+
+                CREATE INDEX IF NOT EXISTS idx_saved_index_items_author_kind
+                    ON saved_index_items(viewer_user_id, author_username, kind);
+
+                CREATE TABLE IF NOT EXISTS saved_index_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    viewer_user_id TEXT NOT NULL,
+                    requested_at TEXT NOT NULL,
+                    endpoint TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_saved_index_requests_viewer_time
+                    ON saved_index_requests(viewer_user_id, requested_at);
                 """
             )
+            state_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(saved_index_state)").fetchall()
+            }
+            if "head_gap_cursor" not in state_cols:
+                conn.execute(
+                    "ALTER TABLE saved_index_state ADD COLUMN head_gap_cursor TEXT"
+                )
 
     def create_run(
         self,
@@ -241,14 +315,6 @@ class RunStore:
             if cur.rowcount == 0:
                 raise KeyError(f"Run '{run_id}' not found.")
 
-    def record_seen_media(self, run_id: str, media_pk: str, kind: MediaKind) -> bool:
-        with self._connect() as conn:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO seen_media (run_id, media_pk, kind) VALUES (?, ?, ?)",
-                (run_id, media_pk, kind.value),
-            )
-            return cur.rowcount > 0
-
     def record_seen_media_batch(
         self, run_id: str, items: Sequence[tuple[str, MediaKind]]
     ) -> int:
@@ -353,22 +419,44 @@ class RunStore:
                 raise KeyError(f"Run '{run_id}' not found.")
 
     def recover_interrupted_runs(self) -> int:
-        """Mark stale 'running' rows from a prior crash/forced exit as aborted and resumable."""
+        """Mark stale 'running' rows from a prior crash/forced exit as aborted."""
         now = utc_now_iso()
-        reason = (
-            "Operacja została przerwana przez zamknięcie lub restart aplikacji. "
-            "Możesz wznowić ją od ostatniego punktu zatrzymania."
-        )
         green_values = tuple(s.value for s in _GREEN_STATUSES)
         with self._connect() as conn:
             stale_rows = conn.execute(
-                "SELECT run_id, verification_json FROM runs WHERE status = ?",
+                """
+                SELECT run_id, phase, posts_done, reels_done, resumable, verification_json
+                FROM runs
+                WHERE status = ?
+                """,
                 (RunStatus.RUNNING.value,),
             ).fetchall()
             if not stale_rows:
                 return 0
             for row in stale_rows:
                 rid = row["run_id"]
+                posts_done = bool(row["posts_done"])
+                reels_done = bool(row["reels_done"])
+                if posts_done and reels_done:
+                    recovered_resumable = False
+                elif row["phase"] == RunPhase.VERIFYING.value:
+                    recovered_resumable = bool(row["resumable"])
+                else:
+                    recovered_resumable = True
+
+                if recovered_resumable:
+                    reason = (
+                        "Operacja została przerwana przez zamknięcie lub restart aplikacji. "
+                        "Możesz wznowić ją od ostatniego punktu zatrzymania."
+                    )
+                elif row["phase"] == RunPhase.VERIFYING.value:
+                    reason = (
+                        "Weryfikacja read-only została przerwana przez zamknięcie lub restart aplikacji. "
+                        "Możesz uruchomić ponowną weryfikację read-only."
+                    )
+                else:
+                    reason = "Operacja została przerwana przez zamknięcie lub restart aplikacji."
+
                 has_unsaved = (
                     conn.execute(
                         "SELECT 1 FROM saved_items WHERE run_id = ? AND status IN (?, ?) LIMIT 1",
@@ -393,7 +481,7 @@ class RunStore:
                         phase = ?,
                         abort_code = ?,
                         abort_reason = ?,
-                        resumable = 1,
+                        resumable = ?,
                         verification_json = ?,
                         updated_at = ?,
                         finished_at = ?
@@ -404,6 +492,7 @@ class RunStore:
                         RunPhase.ABORTED.value,
                         AbortCode.NETWORK_ERROR.value,
                         reason,
+                        1 if recovered_resumable else 0,
                         verification.model_dump_json(),
                         now,
                         now,
@@ -521,3 +610,372 @@ class RunStore:
             self._build_report(run_row, items_by_run.get(run_row["run_id"], []))
             for run_row in run_rows
         ]
+
+    @staticmethod
+    def _row_to_saved_index_state(row: sqlite3.Row) -> SavedIndexStateRow:
+        return SavedIndexStateRow(
+            viewer_user_id=row["viewer_user_id"],
+            viewer_username=row["viewer_username"],
+            total_saved_count=(
+                int(row["total_saved_count"])
+                if row["total_saved_count"] is not None
+                else None
+            ),
+            auto_enabled=bool(row["auto_enabled"]),
+            head_gap_cursor=row["head_gap_cursor"],
+            tail_cursor=row["tail_cursor"],
+            tail_complete=bool(row["tail_complete"]),
+            cursor_expired=bool(row["cursor_expired"]),
+            last_batch_at=row["last_batch_at"],
+            cooldown_until=row["cooldown_until"],
+            last_error=row["last_error"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_or_create_saved_index_state(
+        self,
+        viewer_user_id: str,
+        viewer_username: str | None = None,
+    ) -> SavedIndexStateRow:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM saved_index_state WHERE viewer_user_id = ?",
+                (viewer_user_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO saved_index_state (
+                        viewer_user_id,
+                        viewer_username,
+                        auto_enabled,
+                        updated_at
+                    ) VALUES (?, ?, 1, ?)
+                    """,
+                    (viewer_user_id, viewer_username, now),
+                )
+                row = conn.execute(
+                    "SELECT * FROM saved_index_state WHERE viewer_user_id = ?",
+                    (viewer_user_id,),
+                ).fetchone()
+            elif viewer_username and row["viewer_username"] != viewer_username:
+                conn.execute(
+                    """
+                    UPDATE saved_index_state
+                    SET viewer_username = ?, updated_at = ?
+                    WHERE viewer_user_id = ?
+                    """,
+                    (viewer_username, now, viewer_user_id),
+                )
+                row = conn.execute(
+                    "SELECT * FROM saved_index_state WHERE viewer_user_id = ?",
+                    (viewer_user_id,),
+                ).fetchone()
+            assert row is not None
+            return self._row_to_saved_index_state(row)
+
+    def update_saved_index_state(
+        self,
+        viewer_user_id: str,
+        *,
+        viewer_username: str | None | object = _UNSET,
+        total_saved_count: int | None | object = _UNSET,
+        auto_enabled: bool | object = _UNSET,
+        head_gap_cursor: str | None | object = _UNSET,
+        tail_cursor: str | None | object = _UNSET,
+        tail_complete: bool | object = _UNSET,
+        cursor_expired: bool | object = _UNSET,
+        last_batch_at: str | None | object = _UNSET,
+        cooldown_until: str | None | object = _UNSET,
+        last_error: str | None | object = _UNSET,
+    ) -> None:
+        now = utc_now_iso()
+        assignments: list[str] = []
+        values: list[object] = []
+
+        if viewer_username is not _UNSET:
+            assignments.append("viewer_username = ?")
+            values.append(viewer_username)
+        if total_saved_count is not _UNSET:
+            assignments.append("total_saved_count = ?")
+            values.append(total_saved_count)
+        if auto_enabled is not _UNSET:
+            assignments.append("auto_enabled = ?")
+            values.append(1 if auto_enabled else 0)
+        if head_gap_cursor is not _UNSET:
+            assignments.append("head_gap_cursor = ?")
+            values.append(head_gap_cursor)
+        if tail_cursor is not _UNSET:
+            assignments.append("tail_cursor = ?")
+            values.append(tail_cursor)
+        if tail_complete is not _UNSET:
+            assignments.append("tail_complete = ?")
+            values.append(1 if tail_complete else 0)
+        if cursor_expired is not _UNSET:
+            assignments.append("cursor_expired = ?")
+            values.append(1 if cursor_expired else 0)
+        if last_batch_at is not _UNSET:
+            assignments.append("last_batch_at = ?")
+            values.append(last_batch_at)
+        if cooldown_until is not _UNSET:
+            assignments.append("cooldown_until = ?")
+            values.append(cooldown_until)
+        if last_error is not _UNSET:
+            assignments.append("last_error = ?")
+            values.append(last_error)
+
+        assignments.append("updated_at = ?")
+        values.append(now)
+        values.append(viewer_user_id)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO saved_index_state (
+                    viewer_user_id, auto_enabled, updated_at
+                ) VALUES (?, 1, ?)
+                """,
+                (viewer_user_id, now),
+            )
+            conn.execute(
+                f"UPDATE saved_index_state SET {', '.join(assignments)} WHERE viewer_user_id = ?",
+                values,
+            )
+
+    def get_saved_index_known_pks(
+        self,
+        viewer_user_id: str,
+        candidate_pks: Sequence[str],
+    ) -> set[str]:
+        unique_pks = list(dict.fromkeys(str(pk) for pk in candidate_pks if pk))
+        if not unique_pks:
+            return set()
+        placeholders = ", ".join("?" for _ in unique_pks)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT media_pk
+                FROM saved_index_items
+                WHERE viewer_user_id = ? AND media_pk IN ({placeholders})
+                """,
+                [viewer_user_id, *unique_pks],
+            ).fetchall()
+        return {str(row["media_pk"]) for row in rows}
+
+    def upsert_saved_index_items(
+        self,
+        viewer_user_id: str,
+        items: Sequence[SavedIndexItem],
+    ) -> int:
+        if not items:
+            return 0
+        now = utc_now_iso()
+        inserted = 0
+        with self._connect() as conn:
+            for item in items:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO saved_index_items (
+                        viewer_user_id,
+                        media_pk,
+                        code,
+                        kind,
+                        author_username,
+                        author_user_id,
+                        discovered_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        viewer_user_id,
+                        item.media_pk,
+                        item.code,
+                        item.kind.value,
+                        item.author_username,
+                        item.author_user_id,
+                        now,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+        return inserted
+
+    def remove_saved_index_item(
+        self,
+        viewer_user_id: str,
+        media_pk: str,
+        *,
+        decrement_total: bool = True,
+    ) -> bool:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM saved_index_items
+                WHERE viewer_user_id = ? AND media_pk = ?
+                """,
+                (viewer_user_id, media_pk),
+            )
+            removed = cur.rowcount > 0
+            if removed and decrement_total:
+                conn.execute(
+                    """
+                    UPDATE saved_index_state
+                    SET total_saved_count = CASE
+                        WHEN total_saved_count IS NOT NULL AND total_saved_count > 0
+                        THEN total_saved_count - 1
+                        ELSE total_saved_count
+                    END,
+                        updated_at = ?
+                    WHERE viewer_user_id = ?
+                    """,
+                    (now, viewer_user_id),
+                )
+        return removed
+
+    def record_saved_index_request(
+        self,
+        viewer_user_id: str,
+        endpoint: str,
+        *,
+        now_iso: str | None = None,
+    ) -> None:
+        now_dt = _resolve_utc_now(now_iso)
+        cutoff_48h = (now_dt - timedelta(hours=48)).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO saved_index_requests (viewer_user_id, requested_at, endpoint)
+                VALUES (?, ?, ?)
+                """,
+                (viewer_user_id, now_dt.isoformat(), endpoint),
+            )
+            conn.execute(
+                "DELETE FROM saved_index_requests WHERE requested_at < ?",
+                (cutoff_48h,),
+            )
+
+    def count_saved_index_requests_24h(
+        self,
+        viewer_user_id: str,
+        *,
+        now_iso: str | None = None,
+    ) -> int:
+        now_dt = _resolve_utc_now(now_iso)
+        cutoff_24h = (now_dt - timedelta(hours=24)).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM saved_index_requests
+                WHERE viewer_user_id = ? AND requested_at >= ?
+                """,
+                (viewer_user_id, cutoff_24h),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def get_latest_saved_index_viewer_id(self) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT viewer_user_id
+                FROM saved_index_state
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        return str(row["viewer_user_id"]) if row is not None else None
+
+    def get_saved_index_summary(
+        self,
+        viewer_user_id: str,
+        *,
+        running: bool = False,
+        daily_limit: int = 30,
+        top_limit: int = 15,
+        now_iso: str | None = None,
+    ) -> SavedIndexSummary:
+        now_dt = _resolve_utc_now(now_iso)
+        cutoff_24h = (now_dt - timedelta(hours=24)).isoformat()
+        with self._connect() as conn:
+            state_row = conn.execute(
+                "SELECT * FROM saved_index_state WHERE viewer_user_id = ?",
+                (viewer_user_id,),
+            ).fetchone()
+            counts_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_cnt,
+                    SUM(CASE WHEN kind = 'post' THEN 1 ELSE 0 END) AS posts_cnt,
+                    SUM(CASE WHEN kind = 'reel' THEN 1 ELSE 0 END) AS reels_cnt
+                FROM saved_index_items
+                WHERE viewer_user_id = ?
+                """,
+                (viewer_user_id,),
+            ).fetchone()
+            author_rows = conn.execute(
+                """
+                SELECT
+                    author_username,
+                    COUNT(*) AS total_cnt,
+                    SUM(CASE WHEN kind = 'post' THEN 1 ELSE 0 END) AS posts_cnt,
+                    SUM(CASE WHEN kind = 'reel' THEN 1 ELSE 0 END) AS reels_cnt
+                FROM saved_index_items
+                WHERE viewer_user_id = ?
+                GROUP BY author_username
+                ORDER BY total_cnt DESC, author_username ASC
+                LIMIT ?
+                """,
+                (viewer_user_id, top_limit),
+            ).fetchall()
+            req_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM saved_index_requests
+                WHERE viewer_user_id = ? AND requested_at >= ?
+                """,
+                (viewer_user_id, cutoff_24h),
+            ).fetchone()
+
+        indexed_count = int(counts_row["total_cnt"] or 0) if counts_row is not None else 0
+        indexed_posts = int(counts_row["posts_cnt"] or 0) if counts_row is not None else 0
+        indexed_reels = int(counts_row["reels_cnt"] or 0) if counts_row is not None else 0
+        requests_24h = int(req_row["cnt"] or 0) if req_row is not None else 0
+
+        state = self._row_to_saved_index_state(state_row) if state_row is not None else None
+        total_saved = state.total_saved_count if state is not None else None
+        coverage: float | None = None
+        if total_saved is not None and total_saved > 0:
+            coverage = round(min(100.0, (indexed_count * 100.0) / total_saved), 1)
+        elif total_saved == 0:
+            coverage = 100.0
+
+        top_authors = [
+            SavedAuthorStat(
+                username=str(r["author_username"]),
+                total=int(r["total_cnt"] or 0),
+                posts=int(r["posts_cnt"] or 0),
+                reels=int(r["reels_cnt"] or 0),
+            )
+            for r in author_rows
+        ]
+
+        return SavedIndexSummary(
+            viewer_user_id=viewer_user_id,
+            viewer_username=state.viewer_username if state is not None else None,
+            total_saved_count=total_saved,
+            indexed_count=indexed_count,
+            indexed_posts=indexed_posts,
+            indexed_reels=indexed_reels,
+            coverage_percent=coverage,
+            auto_enabled=state.auto_enabled if state is not None else True,
+            running=running,
+            tail_complete=state.tail_complete if state is not None else False,
+            cursor_expired=state.cursor_expired if state is not None else False,
+            requests_last_24h=requests_24h,
+            daily_limit=daily_limit,
+            last_batch_at=state.last_batch_at if state is not None else None,
+            cooldown_until=state.cooldown_until if state is not None else None,
+            last_error=state.last_error if state is not None else None,
+            top_authors=top_authors,
+        )

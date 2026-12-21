@@ -718,3 +718,92 @@ async def test_non_resumable_checkpoint_abort_cannot_resume_and_stays_non_resuma
     verified = await service.wait_for_run(run_id)
     assert verified.resumable is False
     assert run_id not in service._tasks
+
+
+async def test_unsave_service_notifies_on_item_unsaved_once_and_updates_saved_index(
+    tmp_path: Path,
+) -> None:
+    from backend.app.models import SavedIndexItem
+
+    store = RunStore(tmp_path / "runs.db")
+    store.get_or_create_saved_index_state("42", "me")
+    store.update_saved_index_state("42", total_saved_count=5)
+    store.upsert_saved_index_items(
+        "42",
+        [
+            SavedIndexItem(
+                media_pk="1", code="POST1", kind=MediaKind.POST, author_username="creator"
+            ),
+            SavedIndexItem(
+                media_pk="2", code="POST2", kind=MediaKind.POST, author_username="other"
+            ),
+        ],
+    )
+
+    events: list[tuple[str, str]] = []
+
+    def _on_unsaved(viewer_id: str, media_pk: str) -> None:
+        events.append((viewer_id, media_pk))
+        store.remove_saved_index_item(viewer_id, media_pk)
+
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("1", True)]},
+        reel_pages={None: []},
+    )
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+        on_item_unsaved=_on_unsaved,
+    )
+
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=True)
+    report = await service.wait_for_run(run_id)
+    assert report.status == RunStatus.SUCCESS
+    assert events == [("42", "1")]
+
+    summary = store.get_saved_index_summary("42")
+    assert summary.indexed_count == 1
+    assert summary.total_saved_count == 4
+    assert [a.username for a in summary.top_authors] == ["other"]
+
+
+async def test_verification_emits_per_page_sse_progress_and_strips_viewer_user_id(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    notified: list[tuple[str, str]] = []
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={
+            None: [_post("1", True)],
+            "c2": [_post("2", False)],
+        },
+        post_next={None: ("c2", True), "c2": (None, False)},
+        reel_pages={None: [_reel("3", False)]},
+    )
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+        on_item_unsaved=lambda vid, pk: notified.append((vid, pk)),
+    )
+
+    padded_session = SessionCookies(
+        cookies={"sessionid": "s1", "ds_user_id": " 42 ", "csrftoken": "csrf1"},
+        profile_name="default-release",
+        container=None,
+    )
+    run_id = service.start_run(
+        "creator", padded_session, SafetyPresetName.CONSERVATIVE, verify_after=True
+    )
+    verification_messages: list[str] = []
+    async for evt in service.subscribe(run_id):
+        if evt.event_type == "verification":
+            verification_messages.append(evt.message)
+
+    assert notified == [("42", "1")]
+    # Initial banner + 3 page progress events (2 post pages + 1 reel page).
+    assert len(verification_messages) >= 4
+    assert any("sprawdzono 2 postów i 1 rolek" in msg for msg in verification_messages)

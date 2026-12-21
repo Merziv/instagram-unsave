@@ -30,6 +30,7 @@ from backend.app.runtime_paths import (
     get_default_db_path,
     get_frontend_dist_dir,
 )
+from backend.app.saved_index_service import SavedIndexService
 from backend.app.self_update import stage_windows_self_update
 from backend.app.unsave_service import UnsaveService
 from backend.app.updater import GitHubReleaseUpdater
@@ -64,6 +65,7 @@ def create_app(
     update_stager: Callable[[Path, Path, Path], Path] | None = None,
     current_exe_provider: Callable[[], Path | None] | None = None,
     updates_dir: Path | None = None,
+    saved_index_service: SavedIndexService | None = None,
 ) -> FastAPI:
     """Build and wire the localhost-only FastAPI application."""
     resolved_db = Path(db_path) if db_path is not None else get_default_db_path()
@@ -77,15 +79,28 @@ def create_app(
 
     store = RunStore(resolved_db)
     store.recover_interrupted_runs()
+    update_apply_lock = asyncio.Lock()
+    saved_index_holder: list[SavedIndexService] = []
+
+    def _on_item_unsaved(viewer_user_id: str, media_pk: str) -> None:
+        if saved_index_holder:
+            saved_index_holder[0].record_item_unsaved(viewer_user_id, media_pk)
+
     service = UnsaveService(
         store=store,
         client_factory=resolved_client_factory,
         governor_factory=resolved_governor_factory,
+        on_item_unsaved=_on_item_unsaved,
     )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         yield
+        idx_svc: SavedIndexService | None = getattr(
+            application.state, "saved_index_service", None
+        )
+        if idx_svc is not None:
+            await idx_svc.shutdown()
         svc: UnsaveService = application.state.service
         active_run_id = svc.active_run_id
         if active_run_id is not None and svc.request_stop_active():
@@ -117,8 +132,23 @@ def create_app(
         current_exe_provider if current_exe_provider is not None else get_current_executable_path
     )
     application.state.updates_dir = Path(updates_dir) if updates_dir is not None else None
-    application.state.update_apply_lock = asyncio.Lock()
+    application.state.update_apply_lock = update_apply_lock
     application.state.update_staged = False
+
+    resolved_saved_index = (
+        saved_index_service
+        if saved_index_service is not None
+        else SavedIndexService(
+            store=store,
+            client_factory=resolved_client_factory,
+            has_active_scan=service.has_active_run,
+            is_update_active=lambda: bool(
+                application.state.update_staged or update_apply_lock.locked()
+            ),
+        )
+    )
+    saved_index_holder.append(resolved_saved_index)
+    application.state.saved_index_service = resolved_saved_index
 
     application.add_middleware(
         CORSMiddleware,

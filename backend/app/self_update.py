@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+
+from backend.app.runtime_paths import is_frozen
 
 _PS_SINGLE_QUOTE_CHARS = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 
@@ -41,16 +43,71 @@ def _build_sanitized_env() -> dict[str, str]:
     return env
 
 
+def _get_windows_process_image_path(pid: int) -> Path | None:
+    """Return the full executable path for *pid* on Windows, or None if unavailable."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        process_query_limited_information = 0x1000
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return None
+        try:
+            buf_len = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(buf_len.value)
+            ok = kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(buf_len)
+            )
+            if not ok:
+                return None
+            return Path(buf.value)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _detect_onefile_bootloader_pid(current_exe: Path) -> int | None:
+    """In PyInstaller --onefile on Windows, return the parent bootloader PID if it runs current_exe."""
+    if sys.platform != "win32" or not is_frozen():
+        return None
+    ppid = os.getppid()
+    if ppid <= 0 or ppid == os.getpid():
+        return None
+    parent_image = _get_windows_process_image_path(ppid)
+    if parent_image is None:
+        return None
+    try:
+        if parent_image.resolve() == Path(current_exe).resolve():
+            return ppid
+    except OSError:
+        if str(parent_image).lower() == str(current_exe).lower():
+            return ppid
+    return None
+
+
 def build_windows_swap_script(
     current_exe: Path,
     staged_exe: Path,
     current_pid: int,
     relaunch: bool = True,
     log_path: Path | None = None,
+    extra_wait_pids: Sequence[int] = (),
 ) -> str:
     """Build a PowerShell 5.1 script that waits for PID exit and atomically swaps the executable."""
     if isinstance(current_pid, bool) or not isinstance(current_pid, int) or current_pid <= 0:
         raise ValueError(f"Nieprawidłowy identyfikator procesu (PID): {current_pid!r}")
+
+    wait_pids: list[int] = [current_pid]
+    for extra_pid in extra_wait_pids:
+        if isinstance(extra_pid, bool) or not isinstance(extra_pid, int) or extra_pid <= 0:
+            raise ValueError(f"Nieprawidłowy identyfikator procesu (PID): {extra_pid!r}")
+        if extra_pid not in wait_pids:
+            wait_pids.append(extra_pid)
 
     current_path_str = str(Path(current_exe))
     staged_path_str = str(Path(staged_exe))
@@ -58,10 +115,11 @@ def build_windows_swap_script(
     staged_escaped = _escape_ps_single_quoted(staged_path_str)
     backup_escaped = _escape_ps_single_quoted(f"{current_path_str}.bak")
     log_escaped = _escape_ps_single_quoted(str(Path(log_path))) if log_path is not None else ""
+    wait_pids_ps = ", ".join(str(p) for p in wait_pids)
 
     lines = [
         "$ErrorActionPreference = 'Stop'",
-        f"$TargetPid = {current_pid}",
+        f"$TargetPids = @({wait_pids_ps})",
         f"$CurrentExe = '{current_escaped}'",
         f"$StagedExe = '{staged_escaped}'",
         f"$BackupExe = '{backup_escaped}'",
@@ -92,15 +150,19 @@ def build_windows_swap_script(
             "$Exited = $false",
             "$Deadline = [DateTime]::UtcNow.AddSeconds(30)",
             "while ([DateTime]::UtcNow -lt $Deadline) {",
-            "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) {",
+            "    $StillRunning = @($TargetPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })",
+            "    if ($StillRunning.Count -eq 0) {",
             "        $Exited = $true",
             "        break",
             "    }",
             "    Start-Sleep -Milliseconds 250",
             "}",
-            "if (-not $Exited -and (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) {",
-            "    Write-UpdateLog \"Timed out waiting for PID $TargetPid to exit.\"",
-            "    exit 1",
+            "if (-not $Exited) {",
+            "    $StillRunning = @($TargetPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })",
+            "    if ($StillRunning.Count -gt 0) {",
+            "        Write-UpdateLog \"Timed out waiting for PID(s) $($StillRunning -join ',') to exit.\"",
+            "        exit 1",
+            "    }",
             "}",
             "",
             "$MovedToBackup = $false",
@@ -156,7 +218,7 @@ def build_windows_swap_script(
             "    exit 1",
             "}",
             "",
-            "for ($CleanupAttempt = 1; $CleanupAttempt -le 5; $CleanupAttempt++) {",
+            "for ($CleanupAttempt = 1; $CleanupAttempt -le 10; $CleanupAttempt++) {",
             "    if (-not (Test-Path -LiteralPath $BackupExe)) {",
             "        break",
             "    }",
@@ -164,8 +226,8 @@ def build_windows_swap_script(
             "        Remove-Item -LiteralPath $BackupExe -Force -ErrorAction Stop",
             "        break",
             "    } catch {",
-            "        if ($CleanupAttempt -lt 5) {",
-            "            Start-Sleep -Milliseconds 200",
+            "        if ($CleanupAttempt -lt 10) {",
+            "            Start-Sleep -Milliseconds 300",
             "        }",
             "    }",
             "}",
@@ -186,11 +248,18 @@ def stage_windows_self_update(
     updates_dir: Path,
     *,
     current_pid: int | None = None,
+    extra_wait_pids: Sequence[int] | None = None,
     relaunch: bool = True,
     spawn_fn: Callable[[list[str]], Any] | None = None,
 ) -> Path:
     """Write apply_update.ps1 into updates_dir and launch it as a detached process."""
     pid = os.getpid() if current_pid is None else current_pid
+    resolved_extra_pids: list[int] = list(extra_wait_pids) if extra_wait_pids is not None else []
+    if current_pid is None and extra_wait_pids is None:
+        bootloader_pid = _detect_onefile_bootloader_pid(Path(current_exe))
+        if bootloader_pid is not None and bootloader_pid != pid:
+            resolved_extra_pids.append(bootloader_pid)
+
     target_updates_dir = Path(updates_dir)
     target_updates_dir.mkdir(parents=True, exist_ok=True)
 
@@ -200,6 +269,7 @@ def stage_windows_self_update(
         pid,
         relaunch=relaunch,
         log_path=target_updates_dir / "apply_update.log",
+        extra_wait_pids=resolved_extra_pids,
     )
 
     script_path = target_updates_dir / "apply_update.ps1"

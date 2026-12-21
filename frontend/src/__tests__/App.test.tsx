@@ -13,6 +13,10 @@ vi.mock("../api", () => ({
   applyUpdate: vi.fn(),
   listProfiles: vi.fn(),
   verifySession: vi.fn(),
+  getSavedIndex: vi.fn(),
+  updateSavedIndexSettings: vi.fn(),
+  triggerSavedIndexTick: vi.fn(),
+  cancelSavedIndex: vi.fn(),
   startRun: vi.fn(),
   listRuns: vi.fn(),
   getRun: vi.fn(),
@@ -137,8 +141,53 @@ beforeEach(() => {
     username: "logged_user",
     profile_name: "default-release",
     container: null,
+    saved_total_count: null,
     error: null,
   });
+  mockedApi.getSavedIndex.mockResolvedValue({
+    viewer_user_id: "99",
+    viewer_username: "logged_user",
+    total_saved_count: null,
+    indexed_count: 0,
+    indexed_posts: 0,
+    indexed_reels: 0,
+    coverage_percent: null,
+    auto_enabled: true,
+    running: false,
+    tail_complete: false,
+    cursor_expired: false,
+    requests_last_24h: 0,
+    daily_limit: 30,
+    last_batch_at: null,
+    cooldown_until: null,
+    last_error: null,
+    top_authors: [],
+  });
+  mockedApi.updateSavedIndexSettings.mockImplementation(async (autoEnabled) => ({
+    viewer_user_id: "99",
+    viewer_username: "logged_user",
+    total_saved_count: null,
+    indexed_count: 0,
+    indexed_posts: 0,
+    indexed_reels: 0,
+    coverage_percent: null,
+    auto_enabled: autoEnabled,
+    running: false,
+    tail_complete: false,
+    cursor_expired: false,
+    requests_last_24h: 0,
+    daily_limit: 30,
+    last_batch_at: null,
+    cooldown_until: null,
+    last_error: null,
+    top_authors: [],
+  }));
+  mockedApi.triggerSavedIndexTick.mockResolvedValue({
+    started: false,
+    reason: "min_batch_gap",
+    summary: null,
+  });
+  mockedApi.cancelSavedIndex.mockResolvedValue({ cancelled: true });
   mockedApi.listRuns.mockResolvedValue([]);
 });
 
@@ -607,5 +656,198 @@ describe("App", () => {
     expect(
       screen.getByText(/Zatrzymaj skanowanie przed aktualizacją/i)
     ).toBeInTheDocument();
+  });
+
+  it("displays topbar saved total count, triggers startup index tick, and fills target username on author click", async () => {
+    const user = userEvent.setup();
+    mockedApi.verifySession.mockResolvedValue({
+      valid: true,
+      user_id: "99",
+      username: "logged_user",
+      profile_name: "default-release",
+      container: null,
+      saved_total_count: 26946,
+      error: null,
+    });
+    mockedApi.getSavedIndex.mockResolvedValue({
+      viewer_user_id: "99",
+      viewer_username: "logged_user",
+      total_saved_count: 26946,
+      indexed_count: 300,
+      indexed_posts: 200,
+      indexed_reels: 100,
+      coverage_percent: 1.1,
+      auto_enabled: true,
+      running: false,
+      tail_complete: false,
+      cursor_expired: false,
+      requests_last_24h: 6,
+      daily_limit: 30,
+      last_batch_at: "2026-12-21T17:00:00Z",
+      cooldown_until: null,
+      last_error: null,
+      top_authors: [{ username: "creator_top", total: 42, posts: 30, reels: 12 }],
+    });
+    mockedApi.triggerSavedIndexTick.mockResolvedValue({
+      started: false,
+      reason: "min_batch_gap",
+      summary: null,
+    });
+
+    render(<App />);
+
+    const countPill = await screen.findByTestId("saved-total-count");
+    expect(countPill).toHaveTextContent(/26\s?946 zapisanych/);
+
+    await waitFor(() => {
+      expect(mockedApi.triggerSavedIndexTick).toHaveBeenCalledWith(
+        "default-release",
+        null
+      );
+    });
+
+    const authorBtn = await screen.findByRole("button", { name: /@creator_top/i });
+    await user.click(authorBtn);
+    expect(screen.getByLabelText(/Konto docelowe/i)).toHaveValue("creator_top");
+  });
+
+  it("clears previous account saved index when switching Firefox profile", async () => {
+    const user = userEvent.setup();
+    mockedApi.listProfiles.mockResolvedValue([
+      {
+        name: "default-release",
+        path: "C:/Profiles/default-release",
+        is_default: true,
+        containers: [],
+      },
+      {
+        name: "second-profile",
+        path: "C:/Profiles/second-profile",
+        is_default: false,
+        containers: [],
+      },
+    ]);
+    mockedApi.verifySession.mockResolvedValue({
+      valid: true,
+      user_id: "99",
+      username: "logged_user",
+      profile_name: "default-release",
+      container: null,
+      saved_total_count: 150,
+      error: null,
+    });
+    mockedApi.getSavedIndex.mockResolvedValue({
+      viewer_user_id: "99",
+      viewer_username: "logged_user",
+      total_saved_count: 150,
+      indexed_count: 50,
+      indexed_posts: 40,
+      indexed_reels: 10,
+      coverage_percent: 33.3,
+      auto_enabled: true,
+      running: false,
+      tail_complete: false,
+      cursor_expired: false,
+      requests_last_24h: 1,
+      daily_limit: 30,
+      last_batch_at: null,
+      cooldown_until: null,
+      last_error: null,
+      top_authors: [{ username: "alice_only", total: 12, posts: 12, reels: 0 }],
+    });
+
+    render(<App />);
+    expect(await screen.findByRole("button", { name: /@alice_only/i })).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText(/Profil Firefox/i), "second-profile");
+    expect(mockedApi.cancelSavedIndex).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: /@alice_only/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("saved-total-count")).not.toBeInTheDocument();
+  });
+
+  it("awaits getSavedIndex before triggerSavedIndexTick and ignores mismatched-account tick summary", async () => {
+    const callOrder: string[] = [];
+    let resolveIndex!: (value: Awaited<ReturnType<typeof api.getSavedIndex>>) => void;
+
+    mockedApi.verifySession.mockResolvedValue({
+      valid: true,
+      user_id: "99",
+      username: "logged_user",
+      profile_name: "default-release",
+      container: null,
+      saved_total_count: 50,
+      error: null,
+    });
+    mockedApi.getSavedIndex.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          callOrder.push("getSavedIndex");
+          resolveIndex = resolve;
+        })
+    );
+    mockedApi.triggerSavedIndexTick.mockImplementation(async () => {
+      callOrder.push("triggerSavedIndexTick");
+      return {
+        started: false,
+        reason: "cookie_error",
+        summary: {
+          viewer_user_id: "OTHER_ACCOUNT",
+          viewer_username: "stranger",
+          total_saved_count: 9999,
+          indexed_count: 10,
+          indexed_posts: 10,
+          indexed_reels: 0,
+          coverage_percent: 0.1,
+          auto_enabled: true,
+          running: false,
+          tail_complete: false,
+          cursor_expired: false,
+          requests_last_24h: 1,
+          daily_limit: 30,
+          last_batch_at: null,
+          cooldown_until: null,
+          last_error: null,
+          top_authors: [{ username: "leaked_author", total: 10, posts: 10, reels: 0 }],
+        },
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(callOrder).toEqual(["getSavedIndex"]);
+    });
+    // Must not start tick before initial getSavedIndex resolves.
+    expect(mockedApi.triggerSavedIndexTick).not.toHaveBeenCalled();
+
+    act(() => {
+      resolveIndex({
+        viewer_user_id: "99",
+        viewer_username: "logged_user",
+        total_saved_count: 50,
+        indexed_count: 5,
+        indexed_posts: 5,
+        indexed_reels: 0,
+        coverage_percent: 10.0,
+        auto_enabled: true,
+        running: false,
+        tail_complete: false,
+        cursor_expired: false,
+        requests_last_24h: 1,
+        daily_limit: 30,
+        last_batch_at: null,
+        cooldown_until: null,
+        last_error: null,
+        top_authors: [{ username: "own_author", total: 5, posts: 5, reels: 0 }],
+      });
+    });
+
+    await waitFor(() => {
+      expect(callOrder).toEqual(["getSavedIndex", "triggerSavedIndexTick"]);
+    });
+
+    // Cross-account summary from tick must be ignored; own_author stays visible.
+    expect(screen.getByRole("button", { name: /@own_author/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /@leaked_author/i })).not.toBeInTheDocument();
   });
 });

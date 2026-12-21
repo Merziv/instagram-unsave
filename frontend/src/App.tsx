@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 import {
   applyUpdate,
+  cancelSavedIndex,
   checkForUpdate,
   getAppInfo,
   getRun,
+  getSavedIndex,
   listProfiles,
   listRuns,
   resumeRun,
@@ -11,6 +13,8 @@ import {
   startRun,
   stopRun,
   subscribeRunEvents,
+  triggerSavedIndexTick,
+  updateSavedIndexSettings,
   verifyRun,
   verifySession,
 } from "./api";
@@ -18,6 +22,7 @@ import { LiveProgress } from "./components/LiveProgress";
 import { ResultReport } from "./components/ResultReport";
 import { RunForm, type RunFormSubmitValues } from "./components/RunForm";
 import { SessionPanel } from "./components/SessionPanel";
+import { TopAuthorsPanel } from "./components/TopAuthorsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type {
   AppInfo,
@@ -25,9 +30,14 @@ import type {
   RunEvent,
   RunReport,
   RunStatus,
+  SavedIndexSummary,
   SessionSummary,
   UpdateCheckResult,
 } from "./types";
+
+const SAVED_INDEX_POLL_MS = 4000;
+const SAVED_INDEX_BG_MIN_MS = 150 * 60 * 1000;
+const SAVED_INDEX_BG_JITTER_MS = 60 * 60 * 1000;
 
 function getErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim()) {
@@ -63,6 +73,9 @@ export default function App(): JSX.Element {
 
   const [session, setSession] = useState<SessionSummary | null>(null);
   const [verifyingSession, setVerifyingSession] = useState(false);
+  const [savedIndex, setSavedIndex] = useState<SavedIndexSummary | null>(null);
+  const [togglingAutoIndex, setTogglingAutoIndex] = useState(false);
+  const [targetUsername, setTargetUsername] = useState("");
 
   const [activeRun, setActiveRun] = useState<RunReport | null>(null);
   const [liveEvent, setLiveEvent] = useState<RunEvent | null>(null);
@@ -87,6 +100,12 @@ export default function App(): JSX.Element {
   const mountedRef = useRef(true);
   const checkSeqRef = useRef(0);
   const sessionCheckSeqRef = useRef(0);
+  const targetInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionUserIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    sessionUserIdRef.current = session?.valid ? (session.user_id ?? null) : null;
+  }, [session]);
 
   const closeStream = useCallback(() => {
     if (unsubscribeRef.current) {
@@ -110,6 +129,18 @@ export default function App(): JSX.Element {
         setStopping(false);
         setSelectedReport(finalReport);
         setRuns((prev) => upsertRun(prev, finalReport));
+        const currentViewerId = sessionUserIdRef.current;
+        if (currentViewerId) {
+          void Promise.resolve(getSavedIndex(currentViewerId))
+            .then((refreshed) => {
+              if (mountedRef.current && sessionUserIdRef.current === currentViewerId) {
+                setSavedIndex(refreshed);
+              }
+            })
+            .catch(() => {
+              // Ignore non-critical refresh failure after run completion.
+            });
+        }
       };
 
       const unsubscribe = subscribeRunEvents(
@@ -206,11 +237,52 @@ export default function App(): JSX.Element {
         }
         if (summary && typeof summary === "object" && "valid" in summary) {
           setSession(summary);
+          if (summary.valid && summary.user_id) {
+            const viewerId = summary.user_id;
+            void (async () => {
+              try {
+                const idx = await Promise.resolve(getSavedIndex(viewerId));
+                if (
+                  !mountedRef.current ||
+                  seq !== sessionCheckSeqRef.current
+                ) {
+                  return;
+                }
+                if (idx && idx.viewer_user_id === viewerId) {
+                  setSavedIndex(idx);
+                }
+              } catch {
+                // Local index is non-blocking.
+              }
+
+              if (!mountedRef.current || seq !== sessionCheckSeqRef.current) {
+                return;
+              }
+              try {
+                const tickRes = await Promise.resolve(
+                  triggerSavedIndexTick(profile, container)
+                );
+                if (
+                  mountedRef.current &&
+                  seq === sessionCheckSeqRef.current &&
+                  tickRes?.summary &&
+                  tickRes.summary.viewer_user_id === viewerId
+                ) {
+                  setSavedIndex(tickRes.summary);
+                }
+              } catch {
+                // Silent background tick never blocks normal app usage.
+              }
+            })();
+          } else {
+            setSavedIndex(null);
+          }
         }
       } catch (error) {
         if (!mountedRef.current || seq !== sessionCheckSeqRef.current) {
           return;
         }
+        setSavedIndex(null);
         setSession({
           valid: false,
           user_id: null,
@@ -315,12 +387,116 @@ export default function App(): JSX.Element {
     };
   }, []);
 
+  // Poll local saved index only while a quiet background batch is actively running.
+  useEffect(() => {
+    const viewerId = session?.valid ? (session.user_id ?? null) : null;
+    if (!viewerId || !savedIndex?.running) {
+      return;
+    }
+    const pollSeq = sessionCheckSeqRef.current;
+    const pollId = window.setInterval(() => {
+      void Promise.resolve(getSavedIndex(viewerId))
+        .then((refreshed) => {
+          if (
+            mountedRef.current &&
+            pollSeq === sessionCheckSeqRef.current &&
+            refreshed
+          ) {
+            setSavedIndex(refreshed);
+          }
+        })
+        .catch(() => {
+          // Ignore transient poll errors.
+        });
+    }, SAVED_INDEX_POLL_MS);
+
+    return () => {
+      window.clearInterval(pollId);
+    };
+  }, [savedIndex?.running, session?.user_id, session?.valid]);
+
+  // Quiet randomized periodic background tick (2.5-3.5 h) while idle with auto-index enabled.
+  useEffect(() => {
+    const viewerId = session?.valid ? (session.user_id ?? null) : null;
+    if (
+      !viewerId ||
+      !savedIndex?.auto_enabled ||
+      activeRun !== null ||
+      updatingApp ||
+      updateRestarting
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const tickSeq = sessionCheckSeqRef.current;
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      const delayMs =
+        SAVED_INDEX_BG_MIN_MS + Math.floor(Math.random() * SAVED_INDEX_BG_JITTER_MS);
+      timerId = window.setTimeout(() => {
+        if (cancelled) {
+          return;
+        }
+        void Promise.resolve(
+          triggerSavedIndexTick(
+            selectedProfile || null,
+            selectedContainer || null
+          )
+        )
+          .then((tickRes) => {
+            if (
+              !cancelled &&
+              mountedRef.current &&
+              tickSeq === sessionCheckSeqRef.current &&
+              tickRes?.summary &&
+              tickRes.summary.viewer_user_id === viewerId
+            ) {
+              setSavedIndex(tickRes.summary);
+            }
+          })
+          .catch(() => {
+            // Silent background tick never interrupts user.
+          })
+          .finally(() => {
+            if (
+              !cancelled &&
+              mountedRef.current &&
+              tickSeq === sessionCheckSeqRef.current
+            ) {
+              scheduleNext();
+            }
+          });
+      }, delayMs);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [
+    activeRun,
+    savedIndex?.auto_enabled,
+    selectedContainer,
+    selectedProfile,
+    session?.user_id,
+    session?.valid,
+    updateRestarting,
+    updatingApp,
+  ]);
+
   const handleProfileChange = (profileName: string) => {
     sessionCheckSeqRef.current += 1;
     setVerifyingSession(false);
     setSelectedProfile(profileName);
     setSelectedContainer("");
     setSession(null);
+    setSavedIndex(null);
+    void Promise.resolve(cancelSavedIndex()).catch(() => {
+      // Ignore transient cancel failure on profile switch.
+    });
   };
 
   const handleContainerChange = (containerName: string) => {
@@ -328,6 +504,36 @@ export default function App(): JSX.Element {
     setVerifyingSession(false);
     setSelectedContainer(containerName);
     setSession(null);
+    setSavedIndex(null);
+    void Promise.resolve(cancelSavedIndex()).catch(() => {
+      // Ignore transient cancel failure on container switch.
+    });
+  };
+
+  const handleSelectTopAuthor = (username: string) => {
+    setTargetUsername(username.replace(/^@+/, ""));
+    setSubmitError(null);
+    targetInputRef.current?.focus();
+  };
+
+  const handleToggleAutoIndex = async (enabled: boolean) => {
+    const viewerId = session?.valid ? (session.user_id ?? null) : null;
+    if (!viewerId || togglingAutoIndex) {
+      return;
+    }
+    setTogglingAutoIndex(true);
+    try {
+      const updated = await updateSavedIndexSettings(enabled, viewerId);
+      if (mountedRef.current && sessionUserIdRef.current === viewerId) {
+        setSavedIndex(updated);
+      }
+    } catch {
+      // Keep UI calm on transient settings error.
+    } finally {
+      if (mountedRef.current) {
+        setTogglingAutoIndex(false);
+      }
+    }
   };
 
   const handleVerifySession = async () => {
@@ -494,6 +700,16 @@ export default function App(): JSX.Element {
   const isErrorDismissed = updateCheck?.status === "error" && errorDismissed;
   const visibleUpdateCheck =
     isUpdateDismissed || isErrorDismissed ? null : updateCheck;
+  const visibleSavedIndex =
+    session?.valid &&
+    savedIndex &&
+    savedIndex.viewer_user_id === session.user_id
+      ? savedIndex
+      : null;
+  const displaySavedTotal =
+    session?.valid
+      ? visibleSavedIndex?.total_saved_count ?? session.saved_total_count ?? null
+      : null;
 
   return (
     <div className="desktop-app">
@@ -518,17 +734,28 @@ export default function App(): JSX.Element {
               <span className="session-pill-text">Sprawdzanie sesji...</span>
             </div>
           ) : session?.valid ? (
-            <div
-              className="session-pill session-pill-valid"
-              data-testid="session-valid"
-            >
-              <span className="status-dot status-dot-green" aria-hidden="true" />
-              <span className="session-pill-text">
-                Zalogowano: <strong>@{session.username ?? "nieznany"}</strong>
-                {session.user_id ? ` · ${session.user_id}` : ""}
-                {session.container ? ` · ${session.container}` : ""}
-              </span>
-            </div>
+            <>
+              <div
+                className="session-pill session-pill-valid"
+                data-testid="session-valid"
+              >
+                <span className="status-dot status-dot-green" aria-hidden="true" />
+                <span className="session-pill-text">
+                  Zalogowano: <strong>@{session.username ?? "nieznany"}</strong>
+                  {session.user_id ? ` · ${session.user_id}` : ""}
+                  {session.container ? ` · ${session.container}` : ""}
+                </span>
+              </div>
+              {displaySavedTotal != null && (
+                <span
+                  className="saved-count-pill"
+                  data-testid="saved-total-count"
+                  title="Łączna liczba zapisanych postów z kolekcji Wszystkie posty"
+                >
+                  {displaySavedTotal.toLocaleString("pl-PL")} zapisanych
+                </span>
+              )}
+            </>
           ) : session ? (
             <div
               className="session-pill session-pill-invalid"
@@ -588,9 +815,22 @@ export default function App(): JSX.Element {
               disabled={controlsLocked}
               sessionInvalid={sessionInvalid}
               submitError={submitError}
+              targetUsername={targetUsername}
+              onTargetUsernameChange={setTargetUsername}
+              targetInputRef={targetInputRef}
               onStart={(values) => void handleStartRun(values)}
             />
           </div>
+
+          {visibleSavedIndex && (
+            <TopAuthorsPanel
+              summary={visibleSavedIndex}
+              disabled={controlsLocked}
+              togglingAuto={togglingAutoIndex}
+              onSelectAuthor={handleSelectTopAuthor}
+              onToggleAuto={(enabled) => void handleToggleAutoIndex(enabled)}
+            />
+          )}
 
           {actionError && (
             <div className="inline-alert inline-alert-error" role="alert">
@@ -662,7 +902,7 @@ export default function App(): JSX.Element {
             />
           )}
 
-          {!activeRun && !selectedReport && (
+          {!activeRun && !selectedReport && !visibleSavedIndex && (
             <div className="idle-bar" aria-label="Gotowość do pracy">
               <span>Brak historii. Wpisz konto powyżej, aby rozpocząć.</span>
             </div>

@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type JSX } from "react";
+import { useState, type FormEvent, type JSX, type RefObject } from "react";
 import type { SafetyPresetName } from "../types";
 
 export interface RunFormSubmitValues {
@@ -11,6 +11,9 @@ export interface RunFormProps {
   disabled: boolean;
   sessionInvalid: boolean;
   submitError: string | null;
+  targetUsername?: string;
+  onTargetUsernameChange?: (value: string) => void;
+  targetInputRef?: RefObject<HTMLInputElement | null>;
   onStart: (values: RunFormSubmitValues) => void;
 }
 
@@ -18,9 +21,20 @@ export function RunForm({
   disabled,
   sessionInvalid,
   submitError,
+  targetUsername: controlledTargetUsername,
+  onTargetUsernameChange,
+  targetInputRef,
   onStart,
 }: RunFormProps): JSX.Element {
-  const [targetUsername, setTargetUsername] = useState("");
+  const [internalTargetUsername, setInternalTargetUsername] = useState("");
+  const targetUsername = controlledTargetUsername ?? internalTargetUsername;
+  const setTargetUsername = (value: string) => {
+    if (onTargetUsernameChange) {
+      onTargetUsernameChange(value);
+    } else {
+      setInternalTargetUsername(value);
+    }
+  };
   const [safetyPreset, setSafetyPreset] =
     useState<SafetyPresetName>("conservative");
   const [verifyAfter, setVerifyAfter] = useState(true);
@@ -53,6 +67,7 @@ export function RunForm({
                 @
               </span>
               <input
+                ref={targetInputRef}
                 id="target-username"
                 type="text"
                 className="field-control field-control-prefixed"

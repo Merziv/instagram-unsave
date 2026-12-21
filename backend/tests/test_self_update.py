@@ -287,7 +287,8 @@ def test_build_windows_swap_script_quoting_relaunch_and_validation(tmp_path: Pat
     with_relaunch = build_windows_swap_script(current, staged, current_pid=1234, relaunch=True)
     assert "a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bf" in with_relaunch
     assert "Start-Process -FilePath $CurrentExe" in with_relaunch
-    assert "Get-Process -Id $TargetPid -ErrorAction SilentlyContinue" in with_relaunch
+    assert "$TargetPids = @(1234)" in with_relaunch
+    assert "Get-Process -Id $_ -ErrorAction SilentlyContinue" in with_relaunch
     assert "-LiteralPath" in with_relaunch
 
     # Verify PyInstaller --onefile environment reset appears right before relaunch
@@ -306,9 +307,17 @@ def test_build_windows_swap_script_quoting_relaunch_and_validation(tmp_path: Pat
     assert reset_stmt in with_relaunch
     assert with_relaunch.index(reset_stmt) < relaunch_idx
 
-    # Verify 5x retry loops exist for staged exe move and backup removal
+    # Verify retry loops exist for staged exe move (5x) and backup removal (10x)
     assert "for ($Attempt = 1; $Attempt -le 5; $Attempt++)" in with_relaunch
-    assert "for ($CleanupAttempt = 1; $CleanupAttempt -le 5; $CleanupAttempt++)" in with_relaunch
+    assert "for ($CleanupAttempt = 1; $CleanupAttempt -le 10; $CleanupAttempt++)" in with_relaunch
+
+    with_extra_pids = build_windows_swap_script(
+        current, staged, current_pid=1234, extra_wait_pids=[5678, 1234], relaunch=False
+    )
+    assert "$TargetPids = @(1234, 5678)" in with_extra_pids
+
+    with pytest.raises(ValueError):
+        build_windows_swap_script(current, staged, current_pid=1234, extra_wait_pids=[0])
 
     without_relaunch = build_windows_swap_script(current, staged, current_pid=1234, relaunch=False)
     assert "Start-Process" not in without_relaunch

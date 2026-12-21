@@ -4,6 +4,8 @@ import type {
   RunCreateRequest,
   RunEvent,
   RunReport,
+  SavedIndexSummary,
+  SavedIndexTickResponse,
   SessionSummary,
   SessionVerifyRequest,
   UpdateApplyResult,
@@ -104,6 +106,49 @@ export async function verifySession(
   return apiFetch<SessionSummary>("/api/session/verify", {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function getSavedIndex(
+  viewerUserId?: string | null,
+  limit = 15
+): Promise<SavedIndexSummary> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (viewerUserId) {
+    params.set("viewer_user_id", viewerUserId);
+  }
+  return apiFetch<SavedIndexSummary>(`/api/saved-index?${params.toString()}`);
+}
+
+export async function updateSavedIndexSettings(
+  autoEnabled: boolean,
+  viewerUserId?: string | null
+): Promise<SavedIndexSummary> {
+  return apiFetch<SavedIndexSummary>("/api/saved-index/settings", {
+    method: "POST",
+    body: JSON.stringify({
+      viewer_user_id: viewerUserId ?? null,
+      auto_enabled: autoEnabled,
+    }),
+  });
+}
+
+export async function triggerSavedIndexTick(
+  profile?: string | null,
+  container?: string | null
+): Promise<SavedIndexTickResponse> {
+  return apiFetch<SavedIndexTickResponse>("/api/saved-index/tick", {
+    method: "POST",
+    body: JSON.stringify({
+      profile: profile ?? null,
+      container: container ?? null,
+    }),
+  });
+}
+
+export async function cancelSavedIndex(): Promise<{ cancelled: boolean }> {
+  return apiFetch<{ cancelled: boolean }>("/api/saved-index/cancel", {
+    method: "POST",
   });
 }
 

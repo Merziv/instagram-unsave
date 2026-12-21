@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import sqlite3
 from pathlib import Path
 
@@ -11,6 +12,8 @@ from backend.app.models import (
     RunPhase,
     RunStatus,
     SafetyPresetName,
+    SavedAuthorStat,
+    SavedIndexItem,
     SavedItemRecord,
     VerificationReport,
     VerificationStatus,
@@ -22,8 +25,8 @@ def test_persists_checkpoints_dedups_seen_pks_and_builds_grouped_report(tmp_path
     db = tmp_path / "runs.db"
     store = RunStore(db)
     run_id = store.create_run("creator", SafetyPresetName.CONSERVATIVE, verify_after=True)
-    assert store.record_seen_media(run_id, "pk1", MediaKind.POST) is True
-    assert store.record_seen_media(run_id, "pk1", MediaKind.REEL) is False  # deduplicated
+    assert store.record_seen_media_batch(run_id, [("pk1", MediaKind.POST)]) == 1
+    assert store.record_seen_media_batch(run_id, [("pk1", MediaKind.REEL)]) == 0  # deduplicated
     assert store.record_seen_media_batch(
         run_id, [("pk1", MediaKind.POST), ("pk2", MediaKind.REEL)]
     ) == 1
@@ -274,3 +277,180 @@ def test_recover_interrupted_runs_marks_stale_running_rows_resumable(tmp_path: P
     assert r_done is not None
     assert r_done.status == RunStatus.SUCCESS
     assert r_done.resumable is False
+
+
+def test_recover_interrupted_runs_preserves_non_resumable_verify_and_completed_feeds(
+    tmp_path: Path,
+):
+    db = tmp_path / "runs.db"
+    store = RunStore(db)
+
+    # Case 1: Run aborted with CHECKPOINT_REQUIRED (resumable=False) then crashed during verify-only.
+    blocked_verify = store.create_run("blocked_user", SafetyPresetName.CONSERVATIVE, verify_after=True)
+    store.finalize_run(
+        blocked_verify,
+        RunStatus.FAILED,
+        RunPhase.ABORTED,
+        AbortCode.CHECKPOINT_REQUIRED,
+        "checkpoint",
+        resumable=False,
+    )
+    store.update_progress(
+        blocked_verify,
+        status=RunStatus.RUNNING,
+        phase=RunPhase.VERIFYING,
+        abort_code=None,
+        abort_reason=None,
+        finished_at=None,
+    )
+
+    # Case 2: Feeds already finished (posts_done=1, reels_done=1) and crashed during verification.
+    finished_feeds = store.create_run("done_feeds", SafetyPresetName.BALANCED, verify_after=False)
+    store.update_progress(
+        finished_feeds,
+        status=RunStatus.RUNNING,
+        phase=RunPhase.VERIFYING,
+        posts_done=True,
+        reels_done=True,
+        resumable=False,
+    )
+
+    # Case 3: Interrupted during verify-only of an incomplete, resumable run keeps resumable=True.
+    partial_verify = store.create_run("partial_verify", SafetyPresetName.CONSERVATIVE, verify_after=True)
+    store.update_progress(
+        partial_verify,
+        status=RunStatus.RUNNING,
+        phase=RunPhase.VERIFYING,
+        posts_done=False,
+        reels_done=False,
+        resumable=True,
+    )
+
+    assert RunStore(db).recover_interrupted_runs() == 3
+
+    r_blocked = store.get_report(blocked_verify)
+    assert r_blocked is not None
+    assert r_blocked.resumable is False
+    assert r_blocked.phase == RunPhase.ABORTED
+
+    r_feeds = store.get_report(finished_feeds)
+    assert r_feeds is not None
+    assert r_feeds.resumable is False
+
+    r_partial = store.get_report(partial_verify)
+    assert r_partial is not None
+    assert r_partial.resumable is True
+
+
+def test_saved_index_schema_has_no_cookie_columns_and_aggregates_top_authors(tmp_path: Path):
+    db = tmp_path / "runs.db"
+    store = RunStore(db)
+
+    conn = sqlite3.connect(str(db))
+    try:
+        for table in ("saved_index_state", "saved_index_items", "saved_index_requests"):
+            cols = {row[1].lower() for row in conn.execute(f"PRAGMA table_info({table})")}
+            assert cols, f"table {table} must exist"
+            assert not (cols & {"cookie", "cookies", "sessionid", "csrftoken"})
+        idx_names = {
+            row[1]
+            for row in conn.execute("PRAGMA index_list(saved_index_items)").fetchall()
+        }
+        assert "idx_saved_index_items_author_kind" in idx_names
+    finally:
+        conn.close()
+
+    state_a = store.get_or_create_saved_index_state("viewer_a", "alice")
+    assert state_a.auto_enabled is True
+    store.update_saved_index_state("viewer_a", total_saved_count=10)
+
+    inserted = store.upsert_saved_index_items(
+        "viewer_a",
+        [
+            SavedIndexItem(media_pk="1", code="C1", kind=MediaKind.POST, author_username="beta"),
+            SavedIndexItem(media_pk="2", code="C2", kind=MediaKind.REEL, author_username="beta"),
+            SavedIndexItem(media_pk="3", code="C3", kind=MediaKind.POST, author_username="alpha"),
+            SavedIndexItem(media_pk="4", code="C4", kind=MediaKind.POST, author_username="alpha"),
+            SavedIndexItem(media_pk="5", code="C5", kind=MediaKind.REEL, author_username="alpha"),
+            SavedIndexItem(media_pk="5", code="C5", kind=MediaKind.REEL, author_username="alpha"),
+        ],
+    )
+    assert inserted == 5
+    assert store.get_saved_index_known_pks("viewer_a", ["1", "5", "999"]) == {"1", "5"}
+
+    # Second account must remain completely isolated.
+    store.get_or_create_saved_index_state("viewer_b", "bob")
+    store.upsert_saved_index_items(
+        "viewer_b",
+        [SavedIndexItem(media_pk="99", code="B99", kind=MediaKind.POST, author_username="other")],
+    )
+
+    summary_a = store.get_saved_index_summary("viewer_a", running=False, daily_limit=30, top_limit=10)
+    assert summary_a.viewer_user_id == "viewer_a"
+    assert summary_a.viewer_username == "alice"
+    assert summary_a.total_saved_count == 10
+    assert summary_a.indexed_count == 5
+    assert summary_a.indexed_posts == 3
+    assert summary_a.indexed_reels == 2
+    assert summary_a.coverage_percent == 50.0
+    assert summary_a.top_authors == [
+        SavedAuthorStat(username="alpha", total=3, posts=2, reels=1),
+        SavedAuthorStat(username="beta", total=2, posts=1, reels=1),
+    ]
+
+    summary_b = store.get_saved_index_summary("viewer_b")
+    assert summary_b.indexed_count == 1
+    assert [a.username for a in summary_b.top_authors] == ["other"]
+    assert store.get_latest_saved_index_viewer_id() in {"viewer_a", "viewer_b"}
+
+
+def test_remove_saved_index_item_decrements_total_once_and_never_underflows(tmp_path: Path):
+    store = RunStore(tmp_path / "runs.db")
+    store.get_or_create_saved_index_state("viewer_1", "user1")
+    store.update_saved_index_state("viewer_1", total_saved_count=1)
+    store.upsert_saved_index_items(
+        "viewer_1",
+        [SavedIndexItem(media_pk="p1", code="P1", kind=MediaKind.POST, author_username="creator")],
+    )
+
+    # Removing unknown pk does not decrement total_saved_count.
+    assert store.remove_saved_index_item("viewer_1", "unknown_pk") is False
+    assert store.get_saved_index_summary("viewer_1").total_saved_count == 1
+
+    # First removal removes item and decrements 1 -> 0.
+    assert store.remove_saved_index_item("viewer_1", "p1") is True
+    summary = store.get_saved_index_summary("viewer_1")
+    assert summary.indexed_count == 0
+    assert summary.total_saved_count == 0
+    assert summary.top_authors == []
+
+    # Second removal of same pk is a no-op and never underflows below 0.
+    assert store.remove_saved_index_item("viewer_1", "p1") is False
+    assert store.get_saved_index_summary("viewer_1").total_saved_count == 0
+
+
+def test_saved_index_requests_24h_rolling_window_and_48h_prune(tmp_path: Path):
+    db = tmp_path / "runs.db"
+    store = RunStore(db)
+    store.get_or_create_saved_index_state("viewer_1", "user1")
+
+    now = datetime(2026, 12, 21, 18, 0, 0, tzinfo=timezone.utc)
+    store.record_saved_index_request(
+        "viewer_1", "tail", now_iso=(now - timedelta(hours=49)).isoformat()
+    )
+    store.record_saved_index_request(
+        "viewer_1", "tail", now_iso=(now - timedelta(hours=25)).isoformat()
+    )
+    store.record_saved_index_request(
+        "viewer_1", "head", now_iso=(now - timedelta(hours=2)).isoformat()
+    )
+    store.record_saved_index_request("viewer_1", "tail", now_iso=now.isoformat())
+
+    assert store.count_saved_index_requests_24h("viewer_1", now_iso=now.isoformat()) == 2
+
+    conn = sqlite3.connect(str(db))
+    try:
+        remaining_rows = conn.execute("SELECT COUNT(*) FROM saved_index_requests").fetchone()[0]
+    finally:
+        conn.close()
+    assert remaining_rows == 3  # -49h row pruned on last record call

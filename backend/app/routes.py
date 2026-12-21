@@ -14,11 +14,17 @@ from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Query, Requ
 from fastapi.responses import StreamingResponse
 
 from backend.app.firefox_cookies import CookieExtractionError
+from backend.app.instagram_client import _SECURITY_ABORT_CODES
 from backend.app.models import (
+    AbortCode,
     AppInfo,
     FirefoxProfileInfo,
     RunCreateRequest,
     RunReport,
+    SavedIndexSettingsRequest,
+    SavedIndexSummary,
+    SavedIndexTickRequest,
+    SavedIndexTickResponse,
     SessionCookies,
     SessionSummary,
     SessionVerifyRequest,
@@ -35,6 +41,7 @@ from backend.app.runtime_paths import (
     get_updates_dir,
     is_frozen,
 )
+from backend.app.saved_index_service import SavedIndexService
 from backend.app.self_update import stage_windows_self_update
 from backend.app.unsave_service import (
     ActiveRunConflictError,
@@ -100,6 +107,39 @@ def normalize_instagram_username(raw: str) -> str:
         )
 
     return candidate
+
+
+_HARD_SESSION_ABORT_CODES = frozenset(
+    {
+        AbortCode.CHECKPOINT_REQUIRED,
+        AbortCode.CHALLENGE_REQUIRED,
+        AbortCode.SENTRY_BLOCK,
+        AbortCode.SESSION_EXPIRED,
+        AbortCode.LOGIN_REDIRECT,
+    }
+)
+
+
+async def _pause_saved_index(request: Request) -> None:
+    saved_index_service: SavedIndexService | None = getattr(
+        request.app.state, "saved_index_service", None
+    )
+    if saved_index_service is None:
+        return
+    await saved_index_service.pause_and_wait()
+
+
+def _ensure_no_active_update(request: Request) -> None:
+    update_lock: asyncio.Lock | None = getattr(
+        request.app.state, "update_apply_lock", None
+    )
+    if getattr(request.app.state, "update_staged", False) or (
+        update_lock is not None and update_lock.locked()
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Trwa instalacja aktualizacji aplikacji. Poczekaj na jej zakończenie.",
+        )
 
 
 @router.get("/app/info", response_model=AppInfo)
@@ -253,6 +293,8 @@ async def apply_update(
         except UpdateError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+        await _pause_saved_index(request)
+
         if service.has_active_run():
             raise HTTPException(
                 status_code=409,
@@ -307,6 +349,8 @@ async def verify_session(
     cookie_extractor = request.app.state.cookie_extractor
     client_factory = request.app.state.client_factory
 
+    await _pause_saved_index(request)
+
     try:
         session = cookie_extractor(payload.profile, payload.container)
     except CookieExtractionError as exc:
@@ -318,8 +362,20 @@ async def verify_session(
         )
 
     client = client_factory(session)
+    saved_total_count: int | None = None
+    count_security_abort: InstagramSafetyAbort | None = None
     try:
         user_id, username = await client.verify_session()
+        fetch_count = getattr(client, "fetch_saved_total_count", None)
+        if callable(fetch_count):
+            try:
+                saved_total_count = await fetch_count()
+            except InstagramSafetyAbort as exc:
+                if exc.code in _SECURITY_ABORT_CODES:
+                    count_security_abort = exc
+                saved_total_count = None
+            except Exception:
+                saved_total_count = None
     except InstagramSafetyAbort as exc:
         return SessionSummary(
             valid=False,
@@ -337,14 +393,93 @@ async def verify_session(
     finally:
         await client.aclose()
 
+    store: RunStore = request.app.state.store
+    saved_index_service: SavedIndexService | None = getattr(
+        request.app.state, "saved_index_service", None
+    )
+    if user_id:
+        store.get_or_create_saved_index_state(user_id, username)
+        if saved_total_count is not None:
+            store.update_saved_index_state(
+                user_id,
+                viewer_username=username,
+                total_saved_count=saved_total_count,
+            )
+        if count_security_abort is not None and saved_index_service is not None:
+            record_cd = getattr(saved_index_service, "record_safety_cooldown", None)
+            if callable(record_cd):
+                record_cd(user_id, count_security_abort.reason)
+
+    if count_security_abort is not None and count_security_abort.code in _HARD_SESSION_ABORT_CODES:
+        return SessionSummary(
+            valid=False,
+            profile_name=session.profile_name,
+            container=session.container,
+            error=count_security_abort.reason,
+        )
+
     return SessionSummary(
         valid=True,
         user_id=user_id,
         username=username,
         profile_name=session.profile_name,
         container=session.container,
+        saved_total_count=saved_total_count,
         error=None,
     )
+
+
+@router.get("/saved-index", response_model=SavedIndexSummary)
+async def get_saved_index(
+    request: Request,
+    viewer_user_id: str | None = Query(default=None),
+    limit: int = Query(default=15, ge=1, le=50),
+) -> SavedIndexSummary:
+    saved_index_service: SavedIndexService = request.app.state.saved_index_service
+    return saved_index_service.get_summary(viewer_user_id=viewer_user_id, top_limit=limit)
+
+
+@router.post("/saved-index/settings", response_model=SavedIndexSummary)
+async def update_saved_index_settings(
+    request: Request,
+    req: SavedIndexSettingsRequest,
+) -> SavedIndexSummary:
+    store: RunStore = request.app.state.store
+    saved_index_service: SavedIndexService = request.app.state.saved_index_service
+    viewer_id = req.viewer_user_id or store.get_latest_saved_index_viewer_id()
+    if not viewer_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Najpierw zweryfikuj aktywną sesję Firefox, aby zmienić ustawienia indeksu.",
+        )
+    return await saved_index_service.set_auto_enabled(viewer_id, req.auto_enabled)
+
+
+@router.post("/saved-index/tick", response_model=SavedIndexTickResponse)
+async def trigger_saved_index_tick(
+    request: Request,
+    req: SavedIndexTickRequest | None = Body(default=None),
+) -> SavedIndexTickResponse:
+    payload = req or SavedIndexTickRequest()
+    cookie_extractor = request.app.state.cookie_extractor
+    saved_index_service: SavedIndexService = request.app.state.saved_index_service
+
+    try:
+        session = cookie_extractor(payload.profile, payload.container)
+    except CookieExtractionError:
+        return SavedIndexTickResponse(
+            started=False,
+            reason="cookie_error",
+            summary=None,
+        )
+
+    return await saved_index_service.trigger_tick(session)
+
+
+@router.post("/saved-index/cancel")
+async def cancel_saved_index(request: Request) -> dict[str, bool]:
+    await _pause_saved_index(request)
+    return {"cancelled": True}
 
 
 @router.post("/runs", response_model=RunReport, status_code=201)
@@ -358,6 +493,7 @@ async def create_run(request: Request, req: RunCreateRequest) -> RunReport:
     store: RunStore = request.app.state.store
     cookie_extractor = request.app.state.cookie_extractor
 
+    _ensure_no_active_update(request)
     if service.has_active_run():
         raise HTTPException(
             status_code=409,
@@ -368,6 +504,9 @@ async def create_run(request: Request, req: RunCreateRequest) -> RunReport:
         session = cookie_extractor(req.profile, req.container)
     except CookieExtractionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await _pause_saved_index(request)
+    _ensure_no_active_update(request)
 
     try:
         run_id = service.start_run(
@@ -440,7 +579,7 @@ async def stop_run(request: Request, run_id: str) -> dict[str, bool]:
     return {"stopped": service.request_stop(run_id)}
 
 
-def _start_existing_run_action(
+async def _start_existing_run_action(
     request: Request,
     run_id: str,
     req: SessionVerifyRequest | None,
@@ -454,6 +593,7 @@ def _start_existing_run_action(
     if store.get_report(run_id) is None:
         raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.")
 
+    _ensure_no_active_update(request)
     if service.has_active_run():
         raise HTTPException(
             status_code=409,
@@ -464,6 +604,9 @@ def _start_existing_run_action(
         session = cookie_extractor(payload.profile, payload.container)
     except CookieExtractionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await _pause_saved_index(request)
+    _ensure_no_active_update(request)
 
     try:
         action(service, run_id, session)
@@ -484,7 +627,7 @@ async def resume_run(
     run_id: str,
     req: SessionVerifyRequest | None = Body(default=None),
 ) -> RunReport:
-    return _start_existing_run_action(
+    return await _start_existing_run_action(
         request,
         run_id,
         req,
@@ -498,7 +641,7 @@ async def verify_run(
     run_id: str,
     req: SessionVerifyRequest | None = Body(default=None),
 ) -> RunReport:
-    return _start_existing_run_action(
+    return await _start_existing_run_action(
         request,
         run_id,
         req,

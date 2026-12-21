@@ -11,7 +11,14 @@ from typing import Any, Protocol
 
 from curl_cffi.requests import AsyncSession
 
-from backend.app.models import AbortCode, MediaItem, MediaKind, SessionCookies
+from backend.app.models import (
+    AbortCode,
+    MediaItem,
+    MediaKind,
+    SavedIndexItem,
+    SavedIndexPage,
+    SessionCookies,
+)
 from backend.app.rate_limiter import InstagramSafetyAbort, classify_response_error
 
 _SECURITY_ABORT_CODES = frozenset(
@@ -45,6 +52,7 @@ DEFAULT_RELAY_OPS: dict[str, str] = {
     "PolarisProfileReelsTabContentQuery": "29591637413831202",
     "PolarisProfileReelsTabContentQuery_connection": "30449546781305106",
     "PolarisPostRootQuery": "29878971921787941",
+    "PolarisProfileSavedTabContentQuery": "27584326974521636",
     "PolarisAPIUnsavePostMutation": "27203919972607144",
     "usePolarisSaveMediaUnsaveMutation": "27371251859134880",
 }
@@ -179,7 +187,19 @@ class CurlCffiTransport:
 _CDN_OPS_CACHE_TTL_SECONDS = 3600.0
 _CDN_OPS_CACHE: dict[str, str] = {}
 _CDN_PROVIDERS_CACHE: dict[str, list[str]] = {}
+_CDN_SCANNED_URLS_CACHE: set[str] = set()
+_CDN_DISCOVERED_OPS_CACHE: set[str] = set()
 _CDN_CACHE_EXPIRES_AT: float = 0.0
+
+
+def _ensure_cdn_cache_fresh(now: float) -> None:
+    global _CDN_CACHE_EXPIRES_AT
+    if _CDN_CACHE_EXPIRES_AT and now >= _CDN_CACHE_EXPIRES_AT:
+        _CDN_OPS_CACHE.clear()
+        _CDN_PROVIDERS_CACHE.clear()
+        _CDN_SCANNED_URLS_CACHE.clear()
+        _CDN_DISCOVERED_OPS_CACHE.clear()
+        _CDN_CACHE_EXPIRES_AT = 0.0
 
 
 def clear_cdn_ops_cache() -> None:
@@ -187,6 +207,8 @@ def clear_cdn_ops_cache() -> None:
     global _CDN_CACHE_EXPIRES_AT
     _CDN_OPS_CACHE.clear()
     _CDN_PROVIDERS_CACHE.clear()
+    _CDN_SCANNED_URLS_CACHE.clear()
+    _CDN_DISCOVERED_OPS_CACHE.clear()
     _CDN_CACHE_EXPIRES_AT = 0.0
 
 
@@ -268,12 +290,17 @@ class InstagramClient:
         self._providers: dict[str, list[str]] = {
             k: list(v) for k, v in DEFAULT_RELAY_PROVIDERS.items()
         }
-        self._cdn_ops_ready: bool = False
-        if self._discover_cdn_ops and time.monotonic() < _CDN_CACHE_EXPIRES_AT:
-            self._ops.update(_CDN_OPS_CACHE)
-            for name, pvs in _CDN_PROVIDERS_CACHE.items():
-                self._providers[name] = list(pvs)
-            self._cdn_ops_ready = True
+        self._scanned_js_urls: set[str] = set()
+        self._discovered_ops: set[str] = set()
+        if self._discover_cdn_ops:
+            now = time.monotonic()
+            _ensure_cdn_cache_fresh(now)
+            if now < _CDN_CACHE_EXPIRES_AT:
+                self._ops.update(_CDN_OPS_CACHE)
+                for name, pvs in _CDN_PROVIDERS_CACHE.items():
+                    self._providers[name] = list(pvs)
+                self._scanned_js_urls.update(_CDN_SCANNED_URLS_CACHE)
+                self._discovered_ops.update(_CDN_DISCOVERED_OPS_CACHE)
         self._lsd: str = ""
         self._fb_dtsg: str = ""
         self._tokens_bootstrapped: bool = False
@@ -307,6 +334,20 @@ class InstagramClient:
         if self._lsd:
             headers["X-FB-LSD"] = self._lsd
         return headers
+
+    def _build_rest_headers(self, *, referer: str | None = None) -> dict[str, str]:
+        return {
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": referer or f"{self.BASE_URL}/",
+            "X-CSRFToken": self._cookies.get("csrftoken", ""),
+            "X-IG-App-ID": self.WEB_APP_ID,
+            "X-IG-WWW-Claim": "0",
+            "X-Requested-With": "XMLHttpRequest",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
 
     def _rotate_cookies(self, resp: HttpResponse) -> None:
         new_csrf = resp.cookies.get("csrftoken")
@@ -357,20 +398,27 @@ class InstagramClient:
 
     async def _discover_ops_from_html(self, html: str) -> None:
         global _CDN_CACHE_EXPIRES_AT
-        if not self._discover_cdn_ops or self._cdn_ops_ready:
+        if not self._discover_cdn_ops or self._discovered_ops >= set(self._ops.keys()):
             return
+        now = time.monotonic()
+        _ensure_cdn_cache_fresh(now)
+        if now < _CDN_CACHE_EXPIRES_AT:
+            self._scanned_js_urls.update(_CDN_SCANNED_URLS_CACHE)
+            self._discovered_ops.update(_CDN_DISCOVERED_OPS_CACHE)
+            if self._discovered_ops >= set(self._ops.keys()):
+                return
+
         js_urls = sorted(
             {u.replace("\\/", "/") for u in _CDN_JS_RE.findall(html)}
         )
-        if not js_urls:
+        unseen_urls = [u for u in js_urls if u not in self._scanned_js_urls][:25]
+        if not unseen_urls:
             return
 
         sem = asyncio.Semaphore(8)
-
-        fetched_any = False
+        fetched_urls: set[str] = set()
 
         async def _scan(url: str) -> None:
-            nonlocal fetched_any
             async with sem:
                 try:
                     resp = await self._send_raw(
@@ -383,24 +431,25 @@ class InstagramClient:
                     return
                 if resp.status_code != 200 or not resp.text:
                     return
-                fetched_any = True
+                fetched_urls.add(url)
                 for name, doc_id in _OP_RE.findall(resp.text):
                     if name in self._ops:
                         self._ops[name] = doc_id
+                        self._discovered_ops.add(name)
                 for name, deps_raw in _GRAPHQL_DEPS_RE.findall(resp.text):
                     if name in self._ops:
                         pvs = sorted(set(_RELAY_PROVIDER_RE.findall(deps_raw)))
                         if pvs:
                             self._providers[name] = pvs
 
-        await asyncio.gather(*(_scan(u) for u in js_urls[:25]))
-        if fetched_any:
-            self._cdn_ops_ready = True
-            _CDN_OPS_CACHE.clear()
+        await asyncio.gather(*(_scan(u) for u in unseen_urls))
+        if fetched_urls:
+            self._scanned_js_urls.update(fetched_urls)
             _CDN_OPS_CACHE.update(self._ops)
-            _CDN_PROVIDERS_CACHE.clear()
             for name, pvs in self._providers.items():
                 _CDN_PROVIDERS_CACHE[name] = list(pvs)
+            _CDN_SCANNED_URLS_CACHE.update(fetched_urls)
+            _CDN_DISCOVERED_OPS_CACHE.update(self._discovered_ops)
             _CDN_CACHE_EXPIRES_AT = time.monotonic() + _CDN_OPS_CACHE_TTL_SECONDS
 
     async def _bootstrap_html(self, path: str) -> tuple[str, str | None]:
@@ -452,8 +501,7 @@ class InstagramClient:
         if m_dtsg:
             self._fb_dtsg = m_dtsg.group(1)
 
-        if not self._cdn_ops_ready:
-            await self._discover_ops_from_html(html)
+        await self._discover_ops_from_html(html)
 
         m_pid = _PROFILE_ID_RE.search(html)
         return html, (m_pid.group(1) if m_pid else None)
@@ -505,6 +553,31 @@ class InstagramClient:
         )
         return self._classify_or_parse(resp)
 
+    @staticmethod
+    def _parse_saved_flag(
+        node: dict[str, Any],
+        *,
+        require_saved_flag: bool,
+        missing_message: str,
+    ) -> bool | None:
+        has_saved_key = "has_viewer_saved" in node
+        if require_saved_flag and not has_saved_key:
+            raise InstagramSafetyAbort(
+                AbortCode.SCHEMA_MISSING_SAVED_FLAG,
+                missing_message,
+                retryable_read=False,
+            )
+        if not has_saved_key:
+            return None
+        raw_saved = node["has_viewer_saved"]
+        if raw_saved is not None and not isinstance(raw_saved, bool):
+            raise InstagramSafetyAbort(
+                AbortCode.SCHEMA_MISSING_SAVED_FLAG,
+                "Pole 'has_viewer_saved' ma nieoczekiwany typ — przerwano, aby uniknąć fałszywego wyniku.",
+                retryable_read=False,
+            )
+        return raw_saved is True
+
     def _parse_media_item(
         self,
         node: Any,
@@ -519,25 +592,14 @@ class InstagramClient:
                 retryable_read=False,
             )
 
-        has_saved_key = "has_viewer_saved" in node
-        if require_saved_flag and not has_saved_key:
-            raise InstagramSafetyAbort(
-                AbortCode.SCHEMA_MISSING_SAVED_FLAG,
-                "Odpowiedź Instagrama nie zawiera pola 'has_viewer_saved' — przerwano, aby uniknąć fałszywego wyniku 0 zapisanych treści.",
-                retryable_read=False,
-            )
-
-        if has_saved_key:
-            raw_saved = node["has_viewer_saved"]
-            if raw_saved is not None and not isinstance(raw_saved, bool):
-                raise InstagramSafetyAbort(
-                    AbortCode.SCHEMA_MISSING_SAVED_FLAG,
-                    "Pole 'has_viewer_saved' ma nieoczekiwany typ — przerwano, aby uniknąć fałszywego wyniku.",
-                    retryable_read=False,
-                )
-            has_viewer_saved: bool | None = raw_saved is True
-        else:
-            has_viewer_saved = None
+        has_viewer_saved = self._parse_saved_flag(
+            node,
+            require_saved_flag=require_saved_flag,
+            missing_message=(
+                "Odpowiedź Instagrama nie zawiera pola 'has_viewer_saved' — "
+                "przerwano, aby uniknąć fałszywego wyniku 0 zapisanych treści."
+            ),
+        )
 
         raw_pk = node.get("pk")
         if raw_pk is not None and str(raw_pk) != "":
@@ -830,13 +892,16 @@ class InstagramClient:
                 retryable_read=False,
             )
         media = items[0]
-        if "has_viewer_saved" not in media:
-            raise InstagramSafetyAbort(
-                AbortCode.SCHEMA_MISSING_SAVED_FLAG,
-                "Odpowiedź szczegółów rolki nie zawiera pola 'has_viewer_saved' — przerwano dla bezpieczeństwa wyniku.",
-                retryable_read=False,
+        return bool(
+            self._parse_saved_flag(
+                media,
+                require_saved_flag=True,
+                missing_message=(
+                    "Odpowiedź szczegółów rolki nie zawiera pola 'has_viewer_saved' — "
+                    "przerwano dla bezpieczeństwa wyniku."
+                ),
             )
-        return media["has_viewer_saved"] is True
+        )
 
     async def unsave_media(self, media_pk: str) -> None:
         variables = {"input": {"media_id": str(media_pk)}}
@@ -860,6 +925,114 @@ class InstagramClient:
                 f"Nieoczekiwana odpowiedź mutacji odzapisu dla media_pk={media_pk}.",
                 retryable_read=False,
             )
+
+    async def fetch_saved_total_count(self) -> int | None:
+        """Read-only lookup of total saved media count via ALL_MEDIA_AUTO_COLLECTION."""
+        body = await self._post_graphql(
+            "PolarisProfileSavedTabContentQuery",
+            {"collection_types": ["ALL_MEDIA_AUTO_COLLECTION"], "first": 1},
+        )
+        data = body.get("data")
+        viewer = data.get("viewer") if isinstance(data, dict) else None
+        conn = (
+            viewer.get("collections_unified_with_auto_collections")
+            if isinstance(viewer, dict)
+            else None
+        )
+        edges = conn.get("edges") if isinstance(conn, dict) else None
+        if not isinstance(edges, list):
+            return None
+
+        fallback_count: int | None = None
+        for edge in edges:
+            node = edge.get("node") if isinstance(edge, dict) else None
+            if not isinstance(node, dict):
+                continue
+            raw_count = node.get("collection_media_count")
+            if not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count < 0:
+                continue
+            if node.get("__typename") == "IGAllMediaAutoCollection":
+                return raw_count
+            if fallback_count is None:
+                fallback_count = raw_count
+        return fallback_count
+
+    async def fetch_saved_posts_page(
+        self,
+        max_id: str | None = None,
+        *,
+        count: int = 50,
+    ) -> SavedIndexPage:
+        """Read-only paginated fetch of authenticated user's saved posts with author usernames."""
+        params: dict[str, str] = {"count": str(max(1, int(count)))}
+        if max_id:
+            params["max_id"] = str(max_id)
+
+        resp = await self._send_raw(
+            "GET",
+            f"{self.BASE_URL}/api/v1/feed/saved/posts/",
+            headers=self._build_rest_headers(),
+            params=params,
+        )
+        body = self._classify_or_parse(resp)
+        raw_items = body.get("items")
+        if not isinstance(raw_items, list):
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                "Instagram zwrócił niekompletną odpowiedź listy zapisanych postów.",
+                retryable_read=False,
+            )
+
+        parsed_items: list[SavedIndexItem] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            media = entry.get("media")
+            if not isinstance(media, dict):
+                continue
+
+            raw_pk = media.get("pk")
+            if raw_pk is not None and str(raw_pk) != "":
+                media_pk = str(raw_pk)
+            else:
+                raw_id = str(media.get("id") or "")
+                media_pk = raw_id.split("_", 1)[0] if raw_id else ""
+
+            code = str(media.get("code") or "").strip()
+            user = media.get("user")
+            raw_username = user.get("username") if isinstance(user, dict) else None
+            username = str(raw_username or "").strip().lower()
+            if not media_pk or not code or not username:
+                continue
+
+            raw_author_id = (
+                user.get("pk") or user.get("id") if isinstance(user, dict) else None
+            )
+            author_user_id = (
+                str(raw_author_id)
+                if raw_author_id is not None and str(raw_author_id) != ""
+                else None
+            )
+            product_type = str(media.get("product_type") or "").lower()
+            kind = MediaKind.REEL if product_type == "clips" else MediaKind.POST
+            parsed_items.append(
+                SavedIndexItem(
+                    media_pk=media_pk,
+                    code=code,
+                    kind=kind,
+                    author_username=username,
+                    author_user_id=author_user_id,
+                )
+            )
+
+        raw_next = body.get("next_max_id")
+        next_max_id = str(raw_next) if raw_next is not None and str(raw_next) != "" else None
+        more_available = bool(body.get("more_available", False))
+        return SavedIndexPage(
+            items=parsed_items,
+            next_max_id=next_max_id,
+            more_available=more_available,
+        )
 
     async def aclose(self) -> None:
         try:

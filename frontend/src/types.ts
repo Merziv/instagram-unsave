@@ -60,7 +60,41 @@ export interface SessionSummary {
   username?: string | null;
   profile_name?: string | null;
   container?: string | null;
+  saved_total_count?: number | null;
   error?: string | null;
+}
+
+export interface SavedAuthorStat {
+  username: string;
+  total: number;
+  posts: number;
+  reels: number;
+}
+
+export interface SavedIndexSummary {
+  viewer_user_id: string | null;
+  viewer_username: string | null;
+  total_saved_count: number | null;
+  indexed_count: number;
+  indexed_posts: number;
+  indexed_reels: number;
+  coverage_percent: number | null;
+  auto_enabled: boolean;
+  running: boolean;
+  tail_complete: boolean;
+  cursor_expired: boolean;
+  requests_last_24h: number;
+  daily_limit: number;
+  last_batch_at: string | null;
+  cooldown_until: string | null;
+  last_error: string | null;
+  top_authors: SavedAuthorStat[];
+}
+
+export interface SavedIndexTickResponse {
+  started: boolean;
+  reason: string | null;
+  summary: SavedIndexSummary | null;
 }
 
 export interface CountBreakdown {

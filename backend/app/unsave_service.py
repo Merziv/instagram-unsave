@@ -25,8 +25,12 @@ from backend.app.models import (
     VerificationStatus,
     utc_now_iso,
 )
-from backend.app.rate_limiter import InstagramSafetyAbort, RateGovernor
-from backend.app.run_store import RunStore
+from backend.app.rate_limiter import (
+    InstagramSafetyAbort,
+    RateGovernor,
+    await_or_cancel,
+)
+from backend.app.run_store import RunCheckpoint, RunStore
 
 T = TypeVar("T")
 
@@ -56,6 +60,7 @@ class _UserCancelledError(Exception):
 @dataclass
 class _RunProgressState:
     phase: RunPhase
+    viewer_user_id: str = ""
     scanned_posts: int = 0
     scanned_reels: int = 0
     tracked_saved_pks: set[str] = field(default_factory=set)
@@ -65,34 +70,7 @@ class _RunProgressState:
 
 
 async def _await_or_cancel(coro: Awaitable[T], cancel_event: asyncio.Event) -> T:
-    if cancel_event.is_set():
-        close_fn = getattr(coro, "close", None)
-        if callable(close_fn):
-            close_fn()
-        raise _UserCancelledError()
-
-    work_task = asyncio.ensure_future(coro)
-    cancel_task = asyncio.create_task(cancel_event.wait())
-    try:
-        done, _pending = await asyncio.wait(
-            {work_task, cancel_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if cancel_task in done and not work_task.done():
-            work_task.cancel()
-            try:
-                await work_task
-            except asyncio.CancelledError:
-                pass
-            raise _UserCancelledError()
-        return await work_task
-    finally:
-        if not cancel_task.done():
-            cancel_task.cancel()
-            try:
-                await cancel_task
-            except asyncio.CancelledError:
-                pass
+    return await await_or_cancel(coro, cancel_event, _UserCancelledError)
 
 
 class UnsaveService:
@@ -103,10 +81,13 @@ class UnsaveService:
         store: RunStore,
         client_factory: Callable[[SessionCookies], InstagramClient],
         governor_factory: Callable[[SafetyPresetName], RateGovernor],
+        *,
+        on_item_unsaved: Callable[[str, str], None] | None = None,
     ) -> None:
         self._store = store
         self._client_factory = client_factory
         self._governor_factory = governor_factory
+        self._on_item_unsaved = on_item_unsaved
         self._active_run_id: str | None = None
         self._active_task: asyncio.Task[None] | None = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -294,20 +275,27 @@ class UnsaveService:
         )
         self._broadcast(run_id, event)
 
-    def _init_state_from_report(self, run_id: str, phase: RunPhase) -> _RunProgressState:
+    def _init_state_from_report(
+        self, run_id: str, phase: RunPhase, viewer_user_id: str = ""
+    ) -> _RunProgressState:
         existing = self._store.get_report(run_id)
         if existing is None:
-            return _RunProgressState(phase=phase)
+            return _RunProgressState(phase=phase, viewer_user_id=viewer_user_id)
         unsaved_pks = {item.media_pk for item in existing.unsaved_items}
         failed_pks = {item.media_pk for item in existing.remaining_items}
         return _RunProgressState(
             phase=phase,
+            viewer_user_id=viewer_user_id,
             scanned_posts=existing.scanned_posts,
             scanned_reels=existing.scanned_reels,
             tracked_saved_pks=unsaved_pks | failed_pks,
             unsaved_pks=unsaved_pks,
             failed_pks=failed_pks,
         )
+
+    def _notify_item_unsaved(self, viewer_user_id: str, media_pk: str) -> None:
+        if self._on_item_unsaved is not None and viewer_user_id and media_pk:
+            self._on_item_unsaved(viewer_user_id, media_pk)
 
     def _make_cooldown_hook(
         self, run_id: str, state: _RunProgressState
@@ -462,6 +450,7 @@ class UnsaveService:
                 error_reason=None,
             ),
         )
+        self._notify_item_unsaved(state.viewer_user_id, media_pk)
         self._emit(
             run_id,
             event_type="item",
@@ -741,6 +730,16 @@ class UnsaveService:
                     if is_saved and item.media_pk not in still_saved_by_pk:
                         still_saved_by_pk[item.media_pk] = item
 
+                self._emit(
+                    run_id,
+                    event_type="verification",
+                    message=(
+                        f"Weryfikacja read-only: sprawdzono {v_scanned_posts} postów "
+                        f"i {v_scanned_reels} rolek..."
+                    ),
+                    state=state,
+                )
+
                 has_next = bool(
                     page.more_available
                     and page.next_max_id is not None
@@ -827,6 +826,7 @@ class UnsaveService:
                         error_reason=None,
                     ),
                 )
+                self._notify_item_unsaved(state.viewer_user_id, item.media_pk)
 
         for pk, media in still_saved_by_pk.items():
             if pk not in existing_by_pk:
@@ -932,6 +932,40 @@ class UnsaveService:
             return RunStatus.PARTIAL_SUCCESS
         return RunStatus.FAILED
 
+    def _finalize_scan_abort(
+        self,
+        run_id: str,
+        checkpoint: RunCheckpoint,
+        state: _RunProgressState,
+        *,
+        abort_code: AbortCode,
+        reason: str,
+        resumable: bool,
+    ) -> None:
+        self._store.update_progress(
+            run_id,
+            scanned_posts=state.scanned_posts,
+            scanned_reels=state.scanned_reels,
+        )
+        self._store.update_verification(
+            run_id,
+            VerificationReport(status=VerificationStatus.SKIPPED_ABORT),
+        )
+        final_status = self._derive_final_status(
+            run_id,
+            aborted=True,
+            verify_after=checkpoint.verify_after,
+            verification_status=VerificationStatus.SKIPPED_ABORT,
+        )
+        self._store.finalize_run(
+            run_id,
+            final_status,
+            RunPhase.ABORTED,
+            abort_code,
+            reason,
+            resumable=resumable,
+        )
+
     def _finish_and_notify(self, run_id: str, state: _RunProgressState) -> None:
         report = self._store.get_report(run_id)
         if report is not None:
@@ -960,7 +994,10 @@ class UnsaveService:
         client = self._client_factory(session)
         governor = self._governor_factory(checkpoint.safety_preset)
         cancel_event = self._cancel_events[run_id]
-        state = self._init_state_from_report(run_id, RunPhase.INITIALIZING)
+        viewer_user_id = str(session.cookies.get("ds_user_id") or "").strip()
+        state = self._init_state_from_report(
+            run_id, RunPhase.INITIALIZING, viewer_user_id=viewer_user_id
+        )
 
         try:
             self._emit(
@@ -1084,77 +1121,30 @@ class UnsaveService:
                 )
 
         except _UserCancelledError:
-            reason = "Operacja została bezpiecznie zatrzymana przez użytkownika."
-            self._store.update_progress(
+            self._finalize_scan_abort(
                 run_id,
-                scanned_posts=state.scanned_posts,
-                scanned_reels=state.scanned_reels,
-            )
-            self._store.update_verification(
-                run_id,
-                VerificationReport(status=VerificationStatus.SKIPPED_ABORT),
-            )
-            final_status = self._derive_final_status(
-                run_id,
-                aborted=True,
-                verify_after=checkpoint.verify_after,
-                verification_status=VerificationStatus.SKIPPED_ABORT,
-            )
-            self._store.finalize_run(
-                run_id,
-                final_status,
-                RunPhase.ABORTED,
-                AbortCode.USER_CANCELLED,
-                reason,
+                checkpoint,
+                state,
+                abort_code=AbortCode.USER_CANCELLED,
+                reason="Operacja została bezpiecznie zatrzymana przez użytkownika.",
                 resumable=True,
             )
         except InstagramSafetyAbort as exc:
-            self._store.update_progress(
+            self._finalize_scan_abort(
                 run_id,
-                scanned_posts=state.scanned_posts,
-                scanned_reels=state.scanned_reels,
-            )
-            self._store.update_verification(
-                run_id,
-                VerificationReport(status=VerificationStatus.SKIPPED_ABORT),
-            )
-            final_status = self._derive_final_status(
-                run_id,
-                aborted=True,
-                verify_after=checkpoint.verify_after,
-                verification_status=VerificationStatus.SKIPPED_ABORT,
-            )
-            self._store.finalize_run(
-                run_id,
-                final_status,
-                RunPhase.ABORTED,
-                exc.code,
-                exc.reason,
+                checkpoint,
+                state,
+                abort_code=exc.code,
+                reason=exc.reason,
                 resumable=exc.code in _RESUMABLE_ABORT_CODES,
             )
         except Exception as exc:
-            reason = f"Nieoczekiwany błąd podczas skanowania: {exc}"
-            self._store.update_progress(
+            self._finalize_scan_abort(
                 run_id,
-                scanned_posts=state.scanned_posts,
-                scanned_reels=state.scanned_reels,
-            )
-            self._store.update_verification(
-                run_id,
-                VerificationReport(status=VerificationStatus.SKIPPED_ABORT),
-            )
-            final_status = self._derive_final_status(
-                run_id,
-                aborted=True,
-                verify_after=checkpoint.verify_after,
-                verification_status=VerificationStatus.SKIPPED_ABORT,
-            )
-            self._store.finalize_run(
-                run_id,
-                final_status,
-                RunPhase.ABORTED,
-                AbortCode.NETWORK_ERROR,
-                reason,
+                checkpoint,
+                state,
+                abort_code=AbortCode.NETWORK_ERROR,
+                reason=f"Nieoczekiwany błąd podczas skanowania: {exc}",
                 resumable=True,
             )
         finally:
@@ -1174,7 +1164,10 @@ class UnsaveService:
         client = self._client_factory(session)
         governor = self._governor_factory(checkpoint.safety_preset)
         cancel_event = self._cancel_events[run_id]
-        state = self._init_state_from_report(run_id, RunPhase.VERIFYING)
+        viewer_user_id = str(session.cookies.get("ds_user_id") or "").strip()
+        state = self._init_state_from_report(
+            run_id, RunPhase.VERIFYING, viewer_user_id=viewer_user_id
+        )
 
         try:
             target_user_id = await self._resolve_target_user_id(

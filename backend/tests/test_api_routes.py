@@ -572,3 +572,297 @@ def test_startup_recovers_stale_running_run_and_blocks_resuming_non_resumable_ru
 
         blocked = client.post(f"/api/runs/{completed_id}/resume", json={})
         assert blocked.status_code == 409
+
+
+def test_session_verify_populates_saved_total_count_and_survives_count_failure(
+    tmp_path: Path,
+) -> None:
+    class CountOkClient(FakeStatefulClient):
+        async def fetch_saved_total_count(self) -> int | None:
+            return 26946
+
+    class CountErrClient(FakeStatefulClient):
+        async def fetch_saved_total_count(self) -> int | None:
+            raise RuntimeError("transient GraphQL drift")
+
+    app_ok = create_app(
+        db_path=tmp_path / "runs_ok.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: CountOkClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app_ok) as client:
+        resp = client.post("/api/session/verify", json={})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["valid"] is True
+        assert body["saved_total_count"] == 26946
+
+        idx_resp = client.get("/api/saved-index", params={"viewer_user_id": "99"})
+        assert idx_resp.status_code == 200
+        assert idx_resp.json()["total_saved_count"] == 26946
+
+    app_err = create_app(
+        db_path=tmp_path / "runs_err.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: CountErrClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app_err) as client:
+        resp = client.post("/api/session/verify", json={})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["valid"] is True
+        assert body["saved_total_count"] is None
+
+
+def test_saved_index_endpoints_settings_tick_and_csrf_protection(tmp_path: Path) -> None:
+    from backend.app.models import SavedIndexItem, SavedIndexPage
+    from backend.app.saved_index_service import SavedIndexConfig, SavedIndexService
+
+    class SavedFeedClient(FakeStatefulClient):
+        async def fetch_saved_total_count(self) -> int | None:
+            return 100
+
+        async def fetch_saved_posts_page(
+            self, max_id: str | None = None, *, count: int = 50
+        ) -> SavedIndexPage:
+            return SavedIndexPage(
+                items=[
+                    SavedIndexItem(
+                        media_pk="s1",
+                        code="S1",
+                        kind=MediaKind.POST,
+                        author_username="top_creator",
+                    ),
+                    SavedIndexItem(
+                        media_pk="s2",
+                        code="S2",
+                        kind=MediaKind.REEL,
+                        author_username="top_creator",
+                    ),
+                ],
+                next_max_id=None,
+                more_available=False,
+            )
+
+    from backend.app.run_store import RunStore
+
+    db_path = tmp_path / "runs.db"
+    store = RunStore(db_path)
+
+    async def _noop_sleep(_s: float) -> None:
+        return None
+
+    saved_svc = SavedIndexService(
+        store=store,
+        client_factory=lambda _s: SavedFeedClient({"pk_post_1": False, "pk_reel_1": False}),
+        has_active_scan=lambda: False,
+        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
+        sleep_fn=_noop_sleep,
+    )
+
+    app = create_app(
+        db_path=db_path,
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: SavedFeedClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+        saved_index_service=saved_svc,
+    )
+
+    with TestClient(app) as client:
+        # Cross-site POSTs must be blocked with 403.
+        assert (
+            client.post(
+                "/api/saved-index/tick",
+                json={},
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/saved-index/settings",
+                json={"auto_enabled": False},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            ).status_code
+            == 403
+        )
+
+        # Verify session seeds total_saved_count=100, then tick runs background batch.
+        assert client.post("/api/session/verify", json={}).status_code == 200
+        tick_resp = client.post("/api/saved-index/tick", json={})
+        assert tick_resp.status_code == 200
+        assert tick_resp.json()["started"] is True
+
+        # Wait briefly via GET until background task settles.
+        summary = None
+        for _ in range(30):
+            r = client.get("/api/saved-index", params={"viewer_user_id": "99"})
+            assert r.status_code == 200
+            summary = r.json()
+            if not summary["running"] and summary["indexed_count"] == 2:
+                break
+        assert summary is not None
+        assert summary["indexed_count"] == 2
+        assert summary["top_authors"] == [
+            {"username": "top_creator", "total": 2, "posts": 1, "reels": 1}
+        ]
+
+        # Disabling auto_enabled persists and blocks next tick.
+        settings_resp = client.post(
+            "/api/saved-index/settings",
+            json={"viewer_user_id": "99", "auto_enabled": False},
+        )
+        assert settings_resp.status_code == 200
+        assert settings_resp.json()["auto_enabled"] is False
+
+        tick2 = client.post("/api/saved-index/tick", json={})
+        assert tick2.status_code == 200
+        assert tick2.json()["started"] is False
+        assert tick2.json()["reason"] == "auto_disabled"
+
+
+def test_starting_scan_pauses_running_saved_index_batch(tmp_path: Path) -> None:
+    paused_calls: list[str] = []
+
+    class SpySavedIndexService:
+        async def pause_and_wait(self, timeout: float = 2.0) -> None:
+            del timeout
+            paused_calls.append("await")
+
+        def record_item_unsaved(self, _viewer_id: str, _media_pk: str) -> None:
+            return None
+
+        async def shutdown(self) -> None:
+            return None
+
+    app = create_app(
+        db_path=tmp_path / "runs.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: FakeStatefulClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+        saved_index_service=SpySavedIndexService(),  # type: ignore[arg-type]
+    )
+
+    with TestClient(app) as client:
+        assert client.post("/api/session/verify", json={}).status_code == 200
+        created = client.post(
+            "/api/runs",
+            json={"target_username": "creator", "verify_after": False},
+        )
+        assert created.status_code == 201
+        assert paused_calls == ["await", "await"]
+
+
+def test_saved_index_cookie_error_does_not_leak_previous_account_summary_and_cancel_endpoint_works(
+    tmp_path: Path,
+) -> None:
+    from backend.app.models import SavedIndexItem
+    from backend.app.run_store import RunStore
+
+    db_path = tmp_path / "runs.db"
+    seed = RunStore(db_path)
+    seed.get_or_create_saved_index_state("acc_a", "alice")
+    seed.upsert_saved_index_items(
+        "acc_a",
+        [SavedIndexItem(media_pk="a1", code="A1", kind=MediaKind.POST, author_username="secret_author")],
+    )
+
+    def _broken_cookies(_p: str | None, _c: str | None) -> SessionCookies:
+        raise CookieExtractionError("Brak ciasteczka sessionid.")
+
+    app = create_app(
+        db_path=db_path,
+        profile_lister=lambda: [],
+        cookie_extractor=_broken_cookies,
+        client_factory=lambda _s: FakeStatefulClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+
+    with TestClient(app) as client:
+        tick_resp = client.post("/api/saved-index/tick", json={})
+        assert tick_resp.status_code == 200
+        body = tick_resp.json()
+        assert body["started"] is False
+        assert body["reason"] == "cookie_error"
+        assert body["summary"] is None
+
+        cancel_resp = client.post("/api/saved-index/cancel")
+        assert cancel_resp.status_code == 200
+        assert cancel_resp.json() == {"cancelled": True}
+        assert seed.get_or_create_saved_index_state("acc_a").auto_enabled is True
+
+
+def test_session_verify_handles_security_abort_from_saved_count_with_cooldown(
+    tmp_path: Path,
+) -> None:
+    class RateLimitedCountClient(FakeStatefulClient):
+        async def fetch_saved_total_count(self) -> int | None:
+            raise InstagramSafetyAbort(AbortCode.RATE_LIMITED, "HTTP 429 on count")
+
+    class CheckpointCountClient(FakeStatefulClient):
+        async def fetch_saved_total_count(self) -> int | None:
+            raise InstagramSafetyAbort(AbortCode.CHECKPOINT_REQUIRED, "checkpoint_required")
+
+    app_rl = create_app(
+        db_path=tmp_path / "runs_rl.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: RateLimitedCountClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app_rl) as client:
+        v = client.post("/api/session/verify", json={})
+        assert v.status_code == 200
+        assert v.json()["valid"] is True
+        assert v.json()["saved_total_count"] is None
+
+        tick = client.post("/api/saved-index/tick", json={})
+        assert tick.status_code == 200
+        assert tick.json()["started"] is False
+        assert tick.json()["reason"] == "cooldown_active"
+
+    app_cp = create_app(
+        db_path=tmp_path / "runs_cp.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: CheckpointCountClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app_cp) as client:
+        v2 = client.post("/api/session/verify", json={})
+        assert v2.status_code == 200
+        assert v2.json()["valid"] is False
+        assert "checkpoint_required" in (v2.json()["error"] or "")
+
+
+def test_create_run_returns_409_while_update_is_staged(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "runs.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: FakeStatefulClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    app.state.update_staged = True
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/runs",
+            json={"target_username": "creator", "verify_after": False},
+        )
+        assert resp.status_code == 409
+        assert "aktualizacji" in resp.json()["detail"].lower()

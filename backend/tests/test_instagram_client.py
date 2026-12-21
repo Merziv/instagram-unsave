@@ -479,3 +479,224 @@ async def test_aclose_clears_cookies_and_wraps_transport_errors() -> None:
 def test_default_client_uses_curl_cffi_transport() -> None:
     client = InstagramClient(_session())
     assert isinstance(client._transport, CurlCffiTransport)
+
+
+async def test_fetch_saved_total_count_parses_all_media_auto_collection_and_tolerates_missing() -> None:
+    transport = MockTransport(
+        [
+            _html_bootstrap(profile_id=None),
+            _gql_resp(
+                {
+                    "data": {
+                        "viewer": {
+                            "collections_unified_with_auto_collections": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "__typename": "IGAllMediaAutoCollection",
+                                            "collection_name": "Wszystkie posty",
+                                            "collection_media_count": 26946,
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            ),
+            _gql_resp(
+                {
+                    "data": {
+                        "viewer": {
+                            "collections_unified_with_auto_collections": {
+                                "edges": []
+                            }
+                        }
+                    }
+                }
+            ),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+
+    count = await client.fetch_saved_total_count()
+    assert count == 26946
+
+    gql_call = transport.calls[1]
+    assert gql_call["headers"]["X-FB-Friendly-Name"] == "PolarisProfileSavedTabContentQuery"
+    assert gql_call["data"]["doc_id"] == DEFAULT_RELAY_OPS["PolarisProfileSavedTabContentQuery"]
+    sent_vars = json.loads(gql_call["data"]["variables"])
+    assert sent_vars["collection_types"] == ["ALL_MEDIA_AUTO_COLLECTION"]
+    assert sent_vars["first"] == 1
+
+    missing_count = await client.fetch_saved_total_count()
+    assert missing_count is None
+
+
+async def test_fetch_saved_posts_page_parses_authors_kinds_cursor_and_skips_tombstones() -> None:
+    transport = MockTransport(
+        [
+            HttpResponse(
+                200,
+                {"content-type": "application/json; charset=utf-8"},
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "media": {
+                                    "pk": "101",
+                                    "code": "POST101",
+                                    "product_type": "feed",
+                                    "user": {"pk": "501", "username": "Creator_One"},
+                                }
+                            },
+                            {
+                                "media": {
+                                    "pk": "102",
+                                    "code": "REEL102",
+                                    "product_type": "clips",
+                                    "user": {"pk": "502", "username": "reel_maker"},
+                                }
+                            },
+                            {"media": None},
+                            {
+                                "media": {
+                                    "pk": "103",
+                                    "code": "ORPHAN103",
+                                    "product_type": "feed",
+                                    "user": {"pk": "503"},
+                                }
+                            },
+                        ],
+                        "more_available": True,
+                        "next_max_id": "AQHT_NEXT_CURSOR",
+                        "status": "ok",
+                    }
+                ),
+                {},
+            )
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+
+    page = await client.fetch_saved_posts_page(max_id="AQHT_PREV", count=50)
+    assert len(page.items) == 2
+    assert page.items[0].media_pk == "101"
+    assert page.items[0].code == "POST101"
+    assert page.items[0].kind == MediaKind.POST
+    assert page.items[0].author_username == "creator_one"
+    assert page.items[0].author_user_id == "501"
+    assert page.items[1].media_pk == "102"
+    assert page.items[1].kind == MediaKind.REEL
+    assert page.items[1].author_username == "reel_maker"
+    assert page.next_max_id == "AQHT_NEXT_CURSOR"
+    assert page.more_available is True
+
+    call = transport.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "https://www.instagram.com/api/v1/feed/saved/posts/"
+    assert call["params"] == {"count": "50", "max_id": "AQHT_PREV"}
+    assert call["headers"]["X-IG-App-ID"] == InstagramClient.WEB_APP_ID
+    assert call["headers"]["X-CSRFToken"] == "csrf1"
+
+
+async def test_home_cdn_cache_does_not_block_profile_page_relay_op_discovery() -> None:
+    clear_cdn_ops_cache()
+    home_js = "https://static.cdninstagram.com/rsrc.php/v4/home_only.js"
+    profile_js = "https://static.cdninstagram.com/rsrc.php/v4/profile_ops.js"
+    profile_js_body = (
+        '__d("PolarisProfilePostsQuery_instagramRelayOperation",[],(function(t,n,r,o,a,i){a.exports="88888888888888888"}),null);'
+        '__d("PolarisAPIUnsavePostMutation_instagramRelayOperation",[],(function(t,n,r,o,a,i){a.exports="77777777777777777"}),null);'
+    )
+    profile_html = HttpResponse(
+        200,
+        {"content-type": "text/html; charset=utf-8"},
+        (
+            '<html><script>["LSD",[],{"token":"lsd_tok"}]'
+            '["DTSGInitialData",[],{"token":"dtsg_tok"}]'
+            '"profile_id":"555"'
+            f'<script src="{home_js}"></script>'
+            f'<script src="{profile_js}"></script></script></html>'
+        ),
+        {},
+    )
+    try:
+        # Step 1: Startup verify_session hits "/" which only contains home_only.js (0 target ops).
+        t1 = MockTransport(
+            [
+                _html_bootstrap(profile_id=None, js_url=home_js),
+                HttpResponse(200, {"content-type": "application/javascript"}, "console.log('home');", {}),
+                _gql_resp({"data": {"user": {"pk": "42", "username": "viewer"}}}),
+            ]
+        )
+        c1 = InstagramClient(_session(), transport=t1, discover_cdn_ops=True)
+        await c1.verify_session()
+
+        # Step 2: Scan client opens /{username}/ containing home_only.js + profile_ops.js.
+        # Must skip already-scanned home_only.js and fetch profile_ops.js to discover profile ops!
+        t2 = MockTransport(
+            [
+                profile_html,
+                HttpResponse(200, {"content-type": "application/javascript"}, profile_js_body, {}),
+                _gql_resp({"data": {"user": {"pk": "555", "username": "creator", "is_private": False}}}),
+            ]
+        )
+        c2 = InstagramClient(_session(), transport=t2, discover_cdn_ops=True)
+        await c2.get_profile("creator")
+
+        fetched_urls = [call["url"] for call in t2.calls]
+        assert home_js not in fetched_urls
+        assert profile_js in fetched_urls
+        assert c2._ops["PolarisProfilePostsQuery"] == "88888888888888888"
+        assert c2._ops["PolarisAPIUnsavePostMutation"] == "77777777777777777"
+    finally:
+        clear_cdn_ops_cache()
+
+
+async def test_fetch_media_saved_status_rejects_non_boolean_has_viewer_saved() -> None:
+    transport = MockTransport(
+        [
+            _html_bootstrap(profile_id=None),
+            _gql_resp(
+                {
+                    "data": {
+                        "xdt_api__v1__media__shortcode__web_info": {
+                            "items": [{"pk": "900", "code": "R900", "has_viewer_saved": "true"}]
+                        }
+                    }
+                }
+            ),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+    with pytest.raises(InstagramSafetyAbort) as exc:
+        await client.fetch_media_saved_status("R900")
+    assert exc.value.code == AbortCode.SCHEMA_MISSING_SAVED_FLAG
+
+
+async def test_fetch_saved_posts_page_classifies_rate_limit_and_checkpoint_aborts() -> None:
+    transport = MockTransport(
+        [
+            HttpResponse(
+                429,
+                {"content-type": "application/json"},
+                json.dumps({"message": "Please wait a few minutes", "status": "fail"}),
+                {},
+            ),
+            HttpResponse(
+                400,
+                {"content-type": "application/json"},
+                json.dumps({"message": "checkpoint_required", "status": "fail"}),
+                {},
+            ),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+
+    with pytest.raises(InstagramSafetyAbort) as exc1:
+        await client.fetch_saved_posts_page()
+    assert exc1.value.code == AbortCode.RATE_LIMITED
+
+    with pytest.raises(InstagramSafetyAbort) as exc2:
+        await client.fetch_saved_posts_page()
+    assert exc2.value.code == AbortCode.CHECKPOINT_REQUIRED

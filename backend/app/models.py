@@ -13,6 +13,18 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def parse_utc_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        parsed = datetime.fromisoformat(ts)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
 class MediaKind(str, Enum):
     POST = "post"
     REEL = "reel"
@@ -118,6 +130,7 @@ class SessionSummary(BaseModel):
     username: str | None = None
     profile_name: str | None = None
     container: str | None = None
+    saved_total_count: int | None = None
     error: str | None = None
 
 
@@ -239,3 +252,60 @@ class UpdateApplyResult(BaseModel):
     target_version: str
     message: str
     release_url: str | None = None
+
+
+class SavedIndexItem(BaseModel):
+    media_pk: str
+    code: str
+    kind: MediaKind
+    author_username: str
+    author_user_id: str | None = None
+
+
+class SavedIndexPage(BaseModel):
+    items: list[SavedIndexItem] = Field(default_factory=list)
+    next_max_id: str | None = None
+    more_available: bool = False
+
+
+class SavedAuthorStat(BaseModel):
+    username: str
+    total: int
+    posts: int
+    reels: int
+
+
+class SavedIndexSummary(BaseModel):
+    viewer_user_id: str | None = None
+    viewer_username: str | None = None
+    total_saved_count: int | None = None
+    indexed_count: int = 0
+    indexed_posts: int = 0
+    indexed_reels: int = 0
+    coverage_percent: float | None = None
+    auto_enabled: bool = True
+    running: bool = False
+    tail_complete: bool = False
+    cursor_expired: bool = False
+    requests_last_24h: int = 0
+    daily_limit: int = 30
+    last_batch_at: str | None = None
+    cooldown_until: str | None = None
+    last_error: str | None = None
+    top_authors: list[SavedAuthorStat] = Field(default_factory=list)
+
+
+class SavedIndexSettingsRequest(BaseModel):
+    viewer_user_id: str | None = None
+    auto_enabled: bool
+
+
+class SavedIndexTickRequest(BaseModel):
+    profile: str | None = None
+    container: str | None = None
+
+
+class SavedIndexTickResponse(BaseModel):
+    started: bool
+    reason: str | None = None
+    summary: SavedIndexSummary | None = None
