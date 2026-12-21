@@ -74,14 +74,25 @@ def _assert_server_unreachable(base_url: str) -> None:
             client.get(f"{base_url}/api/app/info")
 
 
+def _make_fake_frontend_dist(tmp_path: Path) -> Path:
+    dist_dir = tmp_path / "frontend_dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    (dist_dir / "index.html").write_text(
+        "<!doctype html><html><body><div id='root'></div></body></html>",
+        encoding="utf-8",
+    )
+    return dist_dir
+
+
 def test_smoke_check_boots_real_app_verifies_spa_and_api_and_exits_zero(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import desktop_launcher
 
-    # Ensure smoke check uses its own isolated temp DB and never creates the default DB.
+    # Ensure smoke check uses its own isolated temp DB and never requires prebuilt frontend/dist.
     unused_db = tmp_path / "should_not_be_used.db"
     monkeypatch.setenv("IG_UNSAVE_DB_PATH", str(unused_db))
+    monkeypatch.setenv("IG_UNSAVE_FRONTEND_DIST", str(_make_fake_frontend_dist(tmp_path)))
 
     assert desktop_launcher.run_smoke_check() == 0
     assert desktop_launcher.main(["--smoke-check"]) == 0
@@ -298,6 +309,7 @@ def test_noconsole_none_stdout_stderr_does_not_crash_uvicorn_logging(
     import desktop_launcher
 
     monkeypatch.setenv("IG_UNSAVE_DB_PATH", str(tmp_path / "runs.db"))
+    monkeypatch.setenv("IG_UNSAVE_FRONTEND_DIST", str(_make_fake_frontend_dist(tmp_path)))
 
     observed_log_configs: list[Any] = []
     worker_errors: list[BaseException] = []
@@ -463,6 +475,7 @@ def test_smoke_check_subprocess_never_touches_default_db_path(tmp_path: Path) ->
     unused_db = tmp_path / "untouched_dir" / "runs.db"
     env = os.environ.copy()
     env["IG_UNSAVE_DB_PATH"] = str(unused_db)
+    env["IG_UNSAVE_FRONTEND_DIST"] = str(_make_fake_frontend_dist(tmp_path))
 
     proc = subprocess.run(
         [sys.executable, str(repo_root / "desktop_launcher.py"), "--smoke-check"],

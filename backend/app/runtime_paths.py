@@ -33,7 +33,10 @@ def get_bundle_dir() -> Path:
 
 
 def get_frontend_dist_dir() -> Path:
-    """Return the directory containing built frontend static assets."""
+    """Return the directory containing built frontend static assets, honoring IG_UNSAVE_FRONTEND_DIST."""
+    override = os.environ.get("IG_UNSAVE_FRONTEND_DIST", "").strip()
+    if override:
+        return Path(override)
     return get_bundle_dir() / "frontend" / "dist"
 
 
