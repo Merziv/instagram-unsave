@@ -67,7 +67,6 @@ class _BlockingClient:
         return ProfileInfo(
             user_id="555",
             username=username,
-            media_count=0,
             is_private=False,
             followed_by_viewer=True,
         )
@@ -232,6 +231,11 @@ def test_swap_script_rolls_back_bak_if_staged_file_missing(tmp_path: Path) -> No
     assert current_exe.exists(), "Original executable was lost instead of rolled back from .bak!"
     assert current_exe.read_bytes() == b"v1"
     assert not Path(f"{current_exe}.bak").exists()
+    log_file = updates_dir / "apply_update.log"
+    assert log_file.is_file()
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "Failed to install staged executable" in log_text
+    assert "Rolled back previous executable from backup." in log_text
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell self-updater test")

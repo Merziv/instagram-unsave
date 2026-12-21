@@ -1,25 +1,26 @@
-# Instagram Saved-Posts Unsave App
+# Instagram Unsave
 
-Local-only fullstack web application (FastAPI + React/TypeScript/Vite) that reuses your currently logged-in Firefox Instagram session (`gallery-dl`-style lock-safe SQLite+WAL cookie extraction) to scan all posts and reels of a target Instagram profile, immediately unsave every saved item found, optionally run a post-run read-only verification scan, and display a grouped green/red status report.
+Local-only Windows desktop and fullstack application (FastAPI + React/TypeScript/Vite, packaged into a single-file `InstagramUnsave.exe`) that reuses your active Firefox Instagram session (`gallery-dl`-style lock-safe SQLite+WAL cookie extraction) to scan all posts and reels of a target Instagram profile, immediately unsave every saved item found, optionally verify the result with a read-only pass, and display a grouped green/red status report.
 
 ## Security & Privacy Guarantees
 
-- **Localhost only:** The standalone desktop launcher binds to `127.0.0.1` on a free ephemeral port; development mode binds to `127.0.0.1:8000` with CORS restricted to `http://127.0.0.1:5173` and `http://localhost:5173`.
-- **Zero cookie persistence:** Cookies (`sessionid`, `csrftoken`, `ds_user_id`) are read from a temporary snapshot of Firefox's `cookies.sqlite` (+ `-wal`/`-shm` when Firefox is running), held strictly in memory for the duration of a request/run, masked in object representations, and never written to SQLite, logs, or API responses.
+- **Localhost only + CSRF protection:** The desktop launcher binds to `127.0.0.1` on a free ephemeral port; development mode binds to `127.0.0.1:8000` with CORS restricted to `http://127.0.0.1:5173` and `http://localhost:5173`. Local `/api/*` requests reject non-loopback `Host` headers, and `POST /api/*` requests reject cross-site (`Sec-Fetch-Site: cross-site`) and foreign `Origin` headers.
+- **Zero cookie persistence:** Cookies (`sessionid`, `csrftoken`, `ds_user_id`) are read from a temporary snapshot of Firefox's `cookies.sqlite` (+ `-wal`/`-shm` while Firefox stays open), held strictly in memory for the duration of a request/run, masked in object representations, and never written to SQLite, logs, or API responses.
 
 ## Windows Standalone App (`InstagramUnsave.exe`)
 
-If you just want to run the app on Windows without installing Python or Node.js:
+To run the app on Windows without installing Python or Node.js:
 
-1. Download `InstagramUnsave.exe` (and optionally `SHA256SUMS.txt` to verify its SHA-256 checksum) from the latest [GitHub Release](https://github.com/Merziv/instagram-unsave/releases/latest).
+1. Download `InstagramUnsave.exe` (and optionally `SHA256SUMS.txt` to verify its SHA-256 checksum) from [GitHub Releases](https://github.com/Merziv/instagram-unsave/releases) once a release is published, or build it locally with `.\scripts\build_release.ps1`.
 2. Make sure you are signed into Instagram in **Firefox**.
 3. Double-click `InstagramUnsave.exe`:
    - Starts the bundled FastAPI server on `127.0.0.1` using an ephemeral port.
-   - Opens a dedicated desktop app window (Microsoft Edge, Google Chrome, or Brave in `--app` mode, falling back to your default browser).
-   - Stores run history and resumable checkpoints in `%LOCALAPPDATA%\InstagramUnsave\runs.db` (outside the executable folder, so updates preserve history).
+   - Opens a centered `980×680` dark desktop window (DPI-normalized to the screen work area, with the bundled app icon) using Microsoft Edge, Google Chrome, or Brave in `--app` mode, falling back to your default browser.
+   - Automatically verifies your default Firefox Instagram session at startup and shows live session status in the top bar.
+   - Stores run history and resumable checkpoints in `%LOCALAPPDATA%\InstagramUnsave\runs.db` (outside the executable folder, so updates preserve history; runs interrupted by a crash or forced close are automatically recovered as resumable on next launch).
    - Automatically stops the background server when you close the app window.
 
-You can also run a headless self-test of the packaged binary at any time:
+Run a headless self-test of the packaged binary at any time:
 
 ```powershell
 .\InstagramUnsave.exe --smoke-check
@@ -27,13 +28,19 @@ You can also run a headless self-test of the packaged binary at any time:
 
 ## In-App GitHub Auto-Updates
 
-- On startup (and whenever you click **Sprawdź aktualizacje** in the header), the app checks the latest stable GitHub Release (`Merziv/instagram-unsave`) over HTTPS.
+- On startup, the app silently checks the latest stable GitHub Release (`Merziv/instagram-unsave`) over HTTPS — network errors or missing releases stay quiet until you click **Sprawdź aktualizacje** in the top bar.
 - When a newer version is available inside the packaged Windows `.exe`, clicking **Pobierz i zaktualizuj**:
-  1. Downloads `SHA256SUMS.txt` and `InstagramUnsave.exe` strictly over HTTPS from official GitHub hosts.
+  1. Downloads `SHA256SUMS.txt` and `InstagramUnsave.exe` strictly over HTTPS from official GitHub hosts (up to 5 verified redirects, stripping auth tokens on CDN hosts).
   2. Verifies the downloaded binary's SHA-256 hash before staging (mismatched files are deleted immediately).
-  3. Performs a rollback-safe atomic executable replacement and relaunches the updated `InstagramUnsave.exe`.
-- In source/development mode, the banner still shows newer versions and links directly to the GitHub Release page.
-- Optional environment overrides: `IG_UNSAVE_GITHUB_REPO` (`owner/repo`) and `IG_UNSAVE_GITHUB_TOKEN` (for higher GitHub API rate limits).
+  3. Performs a rollback-safe atomic executable replacement and relaunches the updated `InstagramUnsave.exe` (errors are logged to `%LOCALAPPDATA%\InstagramUnsave\updates\apply_update.log`, and failed swaps restore and relaunch the previous executable).
+- In source/development mode, the update banner still reports newer versions and links directly to the GitHub Release page.
+
+### Environment Overrides
+
+- `IG_UNSAVE_DB_PATH` — custom path for the SQLite history/checkpoint database (defaults to `%LOCALAPPDATA%\InstagramUnsave\runs.db` when frozen, `data/runs.db` in source mode).
+- `IG_UNSAVE_FRONTEND_DIST` — custom path for the built frontend bundle directory.
+- `IG_UNSAVE_GITHUB_REPO` — override the `owner/repo` slug used by the update checker.
+- `IG_UNSAVE_GITHUB_TOKEN` — optional GitHub token for higher GitHub API rate limits.
 
 ## Building the Windows `.exe` Locally
 
@@ -46,12 +53,14 @@ npm --prefix frontend install
 .\scripts\build_release.ps1
 ```
 
+*(Application icons in `assets/icon.ico` and `frontend/public/` are committed in the repository and can be regenerated with `.venv\Scripts\python.exe scripts\generate_icon.py`.)*
+
 `.\scripts\build_release.ps1` runs the full verification pipeline end-to-end:
 
 1. Backend test suite (`.venv\Scripts\pytest.exe -v`, including version-sync checks)
 2. Frontend test suite (`npm --prefix frontend test`)
 3. Frontend production build (`npm --prefix frontend run build`)
-4. PyInstaller single-file build (`InstagramUnsave.spec`, `--onefile --noconsole`, `upx=False`)
+4. PyInstaller single-file build (`InstagramUnsave.spec`, `--onefile --noconsole`, `upx=False`, embedded `assets/icon.ico`)
 5. Real frozen smoke check (`dist\InstagramUnsave.exe --smoke-check`, verifying exit code `0`)
 6. `dist\SHA256SUMS.txt` generation (UTF-8 without BOM) and verification against `backend.app.updater.parse_sha256sums`
 
@@ -98,33 +107,42 @@ python3 -m venv .venv
 npm --prefix frontend install
 ```
 
-## Running the App
+## Running from Source
 
-### Option 1: Single-Port Local Mode (recommended)
+### Option 1: Desktop Window Mode (Windows)
 
-Build the frontend bundle into `frontend/dist/` and let FastAPI serve both the API and the UI on `http://127.0.0.1:8000`:
+Build the frontend bundle into `frontend/dist/` and launch the centered desktop window directly via `desktop_launcher.py`:
+
+```powershell
+npm --prefix frontend run build
+.venv\Scripts\python.exe desktop_launcher.py
+```
+
+### Option 2: Single-Port Local Mode
+
+Serve both the API and built UI on `http://127.0.0.1:8000`:
 
 ```powershell
 # Windows PowerShell
 npm --prefix frontend run build
-.venv\Scripts\uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+.venv\Scripts\uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 ```bash
 # macOS / Linux
 npm --prefix frontend run build
-.venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+.venv/bin/uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 Open `http://127.0.0.1:8000` in your browser.
 
-### Option 2: Development Mode (Hot Reload)
+### Option 3: Development Mode (Hot Reload)
 
 Run backend and frontend in two separate terminals:
 
 ```powershell
 # Terminal 1 — FastAPI backend (127.0.0.1:8000)
-.venv\Scripts\uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --reload
+.venv\Scripts\uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000 --reload
 
 # Terminal 2 — Vite dev server (127.0.0.1:5173, proxies /api -> 127.0.0.1:8000)
 npm --prefix frontend run dev
@@ -135,7 +153,8 @@ Open `http://127.0.0.1:5173` in your browser.
 ## Firefox Profiles & Multi-Account Containers
 
 - Firefox profiles are auto-detected from `profiles.ini` (and `installs.ini`) on Windows (`%APPDATA%\Mozilla\Firefox`), macOS (`~/Library/Application Support/Firefox`), and Linux (`~/.mozilla/firefox` with snap/flatpak fallback).
-- If you use **Firefox Multi-Account Containers**, select the container name from the **Kontener** dropdown in the UI. Leave it on **Brak (domyślny kontener)** for normal (non-container) tabs.
+- On launch, the default profile is selected and verified automatically; click **Sprawdź sesję** to re-check after switching profile/container or logging in.
+- If you use **Firefox Multi-Account Containers**, pick the container from the **Kontener** dropdown. Leave it on **Domyślny** for normal (non-container) tabs.
 - You do **not** need to close Firefox: the backend copies `cookies.sqlite`, `cookies.sqlite-wal`, and `cookies.sqlite-shm` into a temporary directory, reads the latest cookies, and deletes the temporary copy immediately.
 
 ## Safety Limits & Large Profiles (>1,000 Posts)
@@ -144,13 +163,13 @@ To protect your Instagram account when scanning large profiles:
 
 | Preset | Read delay | Write delay | Periodic cooldowns | Hourly caps |
 | --- | --- | --- | --- | --- |
-| **Bezpieczny (`conservative`, default)** | 2.5–5.5 s | 3.5–7.0 s | 25–45 s / 15 pages, 15–30 s / 10 writes | 120 req/h, 40 writes/h |
-| **Zrównoważony (`balanced`)** | 1.5–3.2 s | 2.5–5.0 s | 15–25 s / 25 pages, 10–20 s / 15 writes | 180 req/h, 60 writes/h |
+| **Bezpieczny (>1k)** (`conservative`, default) | 2.5–5.5 s | 3.5–7.0 s | 25–45 s / 15 pages, 15–30 s / 10 writes | 120 req/h, 40 writes/h |
+| **Zrównoważony** (`balanced`) | 1.5–3.2 s | 2.5–5.0 s | 15–25 s / 25 pages, 10–20 s / 15 writes | 180 req/h, 60 writes/h |
 
-- **Circuit-breaker aborts:** Any `checkpoint_required`, `challenge_required`, `login_required`, `sentry_block`, `feedback_required`, HTML login wall, or missing `has_viewer_saved` schema drift immediately halts the run without unsafe retries and displays the exact **Powód przerwania**.
-- **Resumable checkpoints:** Pagination cursors and seen media PKs are stored in local SQLite (`data/runs.db`) so interrupted runs can be resumed from their last checkpoint via **Wznów od punktu zatrzymania**.
+- **Circuit-breaker aborts:** Any `checkpoint_required`, `challenge_required`, `login_required`, `sentry_block`, `feedback_required`, HTML login wall, incomplete GraphQL feed response, or missing `has_viewer_saved` schema drift immediately halts the run without unsafe retries and displays the exact **Powód przerwania**.
+- **Resumable checkpoints:** Pagination cursors and seen media PKs are stored in local SQLite (`%LOCALAPPDATA%\InstagramUnsave\runs.db` in the packaged `.exe`, `data/runs.db` in source mode) so interrupted runs can be resumed via **Wznów od punktu zatrzymania** (blocked for safety-aborted runs).
 - **Single active run:** Only one scan can run at a time; concurrent start attempts return HTTP `409 Conflict`.
-- **Read-only post-run verification:** Enabled by default, re-scans posts and reels without issuing any write requests to confirm exact before/after counts and detect silent unsave failures.
+- **Read-only post-run verification:** Controlled by **Weryfikuj wynik (read-only)** (enabled by default); re-scans posts and reels without write requests to confirm exact before/after counts and detect silent unsave failures, or run later via **Zweryfikuj ponownie (read-only)**.
 
 ## Running Tests
 

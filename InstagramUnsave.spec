@@ -39,8 +39,7 @@ hiddenimports = [
     "_cffi_backend",
     "uvicorn.logging",
     "uvicorn.loops.auto",
-    "uvicorn.protocols.http.auto",
-    "uvicorn.protocols.websockets.auto",
+    "uvicorn.protocols.http.h11_impl",
     "uvicorn.lifespan.on",
     "backend.app.main",
 ]
@@ -54,7 +53,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=["websockets", "watchfiles", "yaml", "dotenv", "httptools"],
     noarchive=False,
     optimize=0,
 )

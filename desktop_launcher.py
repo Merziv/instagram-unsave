@@ -19,17 +19,10 @@ from typing import Any
 import httpx
 import uvicorn
 
+from backend.app.main import create_app
 from backend.app.version import APP_VERSION
 
-
-def _load_create_app() -> Callable[..., Any]:
-    """Lazily import create_app so importing the launcher never initializes the default DB."""
-    from backend.app.main import create_app
-
-    return create_app
-
 _BROWSER_SPECS: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ...]], ...] = (
-    # Priority 1: Microsoft Edge
     (
         (
             ("PROGRAMFILES(X86)", r"Microsoft\Edge\Application\msedge.exe"),
@@ -38,7 +31,6 @@ _BROWSER_SPECS: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ...]], ...] 
         ),
         ("msedge", "msedge.exe"),
     ),
-    # Priority 2: Google Chrome
     (
         (
             ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
@@ -47,7 +39,6 @@ _BROWSER_SPECS: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ...]], ...] 
         ),
         ("chrome", "chrome.exe", "google-chrome"),
     ),
-    # Priority 3: Brave
     (
         (
             ("PROGRAMFILES", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
@@ -135,6 +126,8 @@ def _build_uvicorn_config(app: Any, *, host: str, port: int) -> uvicorn.Config:
         app,
         host=host,
         port=port,
+        http="h11",
+        ws="none",
         log_level="warning",
         access_log=False,
         log_config=None,
@@ -269,16 +262,13 @@ def run_smoke_check() -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="ig_unsave_smoke_"))
     server: uvicorn.Server | None = None
     server_thread: threading.Thread | None = None
-    prev_db_env = os.environ.get("IG_UNSAVE_DB_PATH")
 
     try:
         db_path = tmp_dir / "smoke_runs.db"
-        os.environ["IG_UNSAVE_DB_PATH"] = str(db_path)
         host = "127.0.0.1"
         port = find_free_port(host)
         base_url = f"http://{host}:{port}"
 
-        create_app = _load_create_app()
         app = create_app(db_path=db_path)
         config = _build_uvicorn_config(app, host=host, port=port)
         server = uvicorn.Server(config)
@@ -334,10 +324,6 @@ def run_smoke_check() -> int:
             server.should_exit = True
         if server_thread is not None:
             server_thread.join(timeout=5.0)
-        if prev_db_env is None:
-            os.environ.pop("IG_UNSAVE_DB_PATH", None)
-        else:
-            os.environ["IG_UNSAVE_DB_PATH"] = prev_db_env
         _cleanup_temp_dir(tmp_dir)
 
 
@@ -374,7 +360,6 @@ def launch_desktop_app(
             srv.should_exit = True
         _terminate_process_nonblocking(browser_proc_ref[0])
 
-    create_app = _load_create_app()
     app = create_app(
         shutdown_callback=_on_shutdown,
         on_heartbeat=_on_heartbeat,

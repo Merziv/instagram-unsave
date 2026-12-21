@@ -539,12 +539,6 @@ body,
   color: var(--red);
 }
 
-.inline-alert-warning {
-  background: var(--amber-bg);
-  border-color: var(--amber-border);
-  color: var(--amber);
-}
-
 .inline-alert-hint {
   margin-top: 3px;
   font-size: 12px;

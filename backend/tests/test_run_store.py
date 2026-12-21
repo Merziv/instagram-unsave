@@ -24,7 +24,9 @@ def test_persists_checkpoints_dedups_seen_pks_and_builds_grouped_report(tmp_path
     run_id = store.create_run("creator", SafetyPresetName.CONSERVATIVE, verify_after=True)
     assert store.record_seen_media(run_id, "pk1", MediaKind.POST) is True
     assert store.record_seen_media(run_id, "pk1", MediaKind.REEL) is False  # deduplicated
-    assert store.record_seen_media(run_id, "pk2", MediaKind.REEL) is True
+    assert store.record_seen_media_batch(
+        run_id, [("pk1", MediaKind.POST), ("pk2", MediaKind.REEL)]
+    ) == 1
 
     store.upsert_saved_item(
         run_id,
@@ -81,7 +83,7 @@ def test_persists_checkpoints_dedups_seen_pks_and_builds_grouped_report(tmp_path
     assert cp.reels_cursor == "cur_r2"
     assert cp.verify_after is True
     assert cp.safety_preset == SafetyPresetName.CONSERVATIVE
-    assert cp.seen_pks == {"pk1", "pk2"}
+    assert reopened.get_seen_pks(run_id) == {"pk1", "pk2"}
 
     report = reopened.get_report(run_id)
     assert report is not None
@@ -228,3 +230,47 @@ def test_list_reports_newest_first_with_limit_and_missing_run(tmp_path: Path):
     assert store.get_report("nonexistent") is None
     with pytest.raises(KeyError):
         store.get_checkpoint("nonexistent")
+
+
+def test_recover_interrupted_runs_marks_stale_running_rows_resumable(tmp_path: Path):
+    db = tmp_path / "runs.db"
+    store = RunStore(db)
+
+    stale_empty = store.create_run("user_empty", SafetyPresetName.CONSERVATIVE, verify_after=True)
+    stale_partial = store.create_run("user_partial", SafetyPresetName.CONSERVATIVE, verify_after=True)
+    store.upsert_saved_item(
+        stale_partial,
+        SavedItemRecord(
+            media_pk="pk1",
+            code="P1",
+            kind=MediaKind.POST,
+            url="https://www.instagram.com/p/P1/",
+            initial_saved=True,
+            current_saved=False,
+            status=ItemStatus.UNSAVED_UNVERIFIED,
+        ),
+    )
+    done_run = store.create_run("user_done", SafetyPresetName.BALANCED, verify_after=False)
+    store.finalize_run(done_run, RunStatus.SUCCESS, RunPhase.COMPLETED, resumable=False)
+
+    recovered = RunStore(db).recover_interrupted_runs()
+    assert recovered == 2
+
+    r_empty = store.get_report(stale_empty)
+    assert r_empty is not None
+    assert r_empty.status == RunStatus.FAILED
+    assert r_empty.phase == RunPhase.ABORTED
+    assert r_empty.resumable is True
+    assert r_empty.verification.status == VerificationStatus.SKIPPED_ABORT
+    assert r_empty.finished_at is not None
+
+    r_partial = store.get_report(stale_partial)
+    assert r_partial is not None
+    assert r_partial.status == RunStatus.PARTIAL_SUCCESS
+    assert r_partial.phase == RunPhase.ABORTED
+    assert r_partial.resumable is True
+
+    r_done = store.get_report(done_run)
+    assert r_done is not None
+    assert r_done.status == RunStatus.SUCCESS
+    assert r_done.resumable is False

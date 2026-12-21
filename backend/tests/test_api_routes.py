@@ -58,7 +58,6 @@ class FakeBlockingClient:
         return ProfileInfo(
             user_id="555",
             username=username,
-            media_count=0,
             is_private=False,
             followed_by_viewer=True,
         )
@@ -101,7 +100,6 @@ class FakeStatefulClient:
         return ProfileInfo(
             user_id="555",
             username=username,
-            media_count=2,
             is_private=False,
             followed_by_viewer=True,
         )
@@ -482,3 +480,95 @@ def test_mounts_frontend_dist_without_shadowing_api_routes(tmp_path: Path) -> No
         missing_resp = client.get("/api/runs/missing-id")
         assert missing_resp.status_code == 404
         assert "detail" in missing_resp.json()
+
+
+def test_blocks_cross_origin_and_non_local_host_api_requests(tmp_path: Path) -> None:
+    shutdowns: list[bool] = []
+    app = create_app(
+        db_path=tmp_path / "runs.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: FakeStatefulClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+        shutdown_callback=lambda: shutdowns.append(True),
+    )
+
+    with TestClient(app) as client:
+        r_evil_origin = client.post(
+            "/api/app/shutdown",
+            headers={"Origin": "https://evil.example"},
+        )
+        assert r_evil_origin.status_code == 403
+        assert shutdowns == []
+
+        r_null_origin = client.post(
+            "/api/app/shutdown",
+            headers={"Origin": "null"},
+        )
+        assert r_null_origin.status_code == 403
+        assert shutdowns == []
+
+        r_cross_site = client.post(
+            "/api/app/shutdown",
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        assert r_cross_site.status_code == 403
+        assert shutdowns == []
+
+        r_bad_host = client.get(
+            "/api/runs",
+            headers={"Host": "evil.example:8000"},
+        )
+        assert r_bad_host.status_code == 403
+
+        r_same_origin = client.post(
+            "/api/app/heartbeat",
+            headers={"Host": "127.0.0.1:8000", "Origin": "http://127.0.0.1:8000"},
+        )
+        assert r_same_origin.status_code == 200
+        assert r_same_origin.json() == {"ok": True}
+
+        r_dev_origin = client.post(
+            "/api/app/shutdown",
+            headers={"Origin": "http://localhost:5173"},
+        )
+        assert r_dev_origin.status_code == 200
+        assert shutdowns == [True]
+
+
+def test_startup_recovers_stale_running_run_and_blocks_resuming_non_resumable_run(
+    tmp_path: Path,
+) -> None:
+    from backend.app.run_store import RunStore
+
+    db_path = tmp_path / "runs.db"
+    seed_store = RunStore(db_path)
+    stale_id = seed_store.create_run("interrupted_user", SafetyPresetName.CONSERVATIVE, verify_after=True)
+    completed_id = seed_store.create_run("done_user", SafetyPresetName.CONSERVATIVE, verify_after=False)
+    seed_store.finalize_run(
+        completed_id,
+        status=seed_store.get_report(completed_id).status.__class__("success"),
+        phase=seed_store.get_report(completed_id).phase.__class__("completed"),
+        resumable=False,
+    )
+
+    app = create_app(
+        db_path=db_path,
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: FakeStatefulClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+
+    with TestClient(app) as client:
+        recovered = client.get(f"/api/runs/{stale_id}")
+        assert recovered.status_code == 200
+        body = recovered.json()
+        assert body["status"] == "failed"
+        assert body["phase"] == "aborted"
+        assert body["resumable"] is True
+
+        blocked = client.post(f"/api/runs/{completed_id}/resume", json={})
+        assert blocked.status_code == 409

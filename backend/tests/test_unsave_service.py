@@ -20,7 +20,11 @@ from backend.app.models import (
 )
 from backend.app.rate_limiter import InstagramSafetyAbort, RateGovernor, SafetyConfig
 from backend.app.run_store import RunStore
-from backend.app.unsave_service import ActiveRunConflictError, UnsaveService
+from backend.app.unsave_service import (
+    ActiveRunConflictError,
+    RunNotResumableError,
+    UnsaveService,
+)
 
 
 def _zero_delay_config(*, max_429_read_retries: int = 2) -> SafetyConfig:
@@ -150,7 +154,7 @@ class FakeInstagramClient:
 async def test_full_success_with_posts_reels_and_read_only_verification(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "creator", 4, False, True),
+        profile=ProfileInfo("555", "creator", False, True),
         post_pages={None: [_post("1", True), _post("2", False)]},
         reel_pages={None: [_reel("3", True), _reel("4", False)]},
     )
@@ -194,7 +198,7 @@ async def test_full_success_with_posts_reels_and_read_only_verification(tmp_path
 async def test_success_when_zero_saved_items_found(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "clean_user", 2, False, False),
+        profile=ProfileInfo("555", "clean_user", False, False),
         post_pages={None: [_post("1", False)]},
         reel_pages={None: [_reel("2", False)]},
     )
@@ -235,7 +239,7 @@ async def test_handles_over_1000_posts_across_multiple_pages(tmp_path: Path):
         post_next[cursor] = (next_cursor, next_cursor is not None)
 
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "mega_creator", 1155, False, True),
+        profile=ProfileInfo("555", "mega_creator", False, True),
         post_pages=post_pages,
         reel_pages={None: []},
         post_next=post_next,
@@ -262,7 +266,7 @@ async def test_handles_over_1000_posts_across_multiple_pages(tmp_path: Path):
 async def test_partial_success_on_mid_run_rate_limit_and_resumes_from_checkpoint(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "creator", 3, False, True),
+        profile=ProfileInfo("555", "creator", False, True),
         post_pages={
             None: [_post("1", True), _post("2", True)],
             "cur_2": [_post("3", True)],
@@ -316,7 +320,7 @@ async def test_partial_success_on_mid_run_rate_limit_and_resumes_from_checkpoint
 async def test_failed_on_checkpoint_keeps_detected_links_red_with_abort_reason(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "creator", 2, False, True),
+        profile=ProfileInfo("555", "creator", False, True),
         post_pages={None: [_post("1", True), _post("2", True)]},
         reel_pages={None: []},
         unsave_errors={
@@ -355,7 +359,7 @@ async def test_deduplicates_shared_reel_and_flags_silent_unsave_failure_during_v
     shared_reel = _reel("pk_shared", True)
     normal_post = _post("pk_ok", True)
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "creator", 2, False, True),
+        profile=ProfileInfo("555", "creator", False, True),
         post_pages={None: [normal_post, shared_reel]},
         reel_pages={None: [shared_reel]},
         silent_unsave_pks={"pk_shared"},
@@ -390,7 +394,7 @@ async def test_deduplicates_shared_reel_and_flags_silent_unsave_failure_during_v
 async def test_repeated_pagination_cursor_terminates_without_infinite_loop(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "loopy", 2, False, True),
+        profile=ProfileInfo("555", "loopy", False, True),
         post_pages={
             None: [_post("1", False)],
             "same_cursor": [_post("2", False)],
@@ -418,7 +422,7 @@ async def test_repeated_pagination_cursor_terminates_without_infinite_loop(tmp_p
 async def test_private_unfollowed_profile_aborts_cleanly(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
-        profile=ProfileInfo("777", "secret_acct", 10, is_private=True, followed_by_viewer=False),
+        profile=ProfileInfo("777", "secret_acct", is_private=True, followed_by_viewer=False),
         post_pages={},
         reel_pages={},
     )
@@ -442,7 +446,7 @@ async def test_single_active_run_lock_and_stop_and_sse_events(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     gate = asyncio.Event()
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "creator", 1, False, True),
+        profile=ProfileInfo("555", "creator", False, True),
         post_pages={None: [_post("1", True)]},
         reel_pages={None: []},
         read_gate=gate,
@@ -483,7 +487,7 @@ async def test_single_active_run_lock_and_stop_and_sse_events(tmp_path: Path):
 async def test_verify_only_pass_after_disabled_verification(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "creator", 1, False, True),
+        profile=ProfileInfo("555", "creator", False, True),
         post_pages={None: [_post("1", True)]},
         reel_pages={None: []},
     )
@@ -512,7 +516,7 @@ async def test_verify_only_pass_after_disabled_verification(tmp_path: Path):
 async def test_read_429_retries_with_backoff_and_emits_cooldown_event(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
-        profile=ProfileInfo("555", "creator", 1, False, True),
+        profile=ProfileInfo("555", "creator", False, True),
         post_pages={None: [_post("1", False)]},
         reel_pages={None: []},
     )
@@ -594,7 +598,7 @@ async def test_resolves_reels_only_unknown_saved_flag_while_skipping_shared_reel
                 saved_state["RONLY"] = False
 
     client = ReelsDetailClient(
-        profile=ProfileInfo("555", "creator", 2, False, True),
+        profile=ProfileInfo("555", "creator", False, True),
         post_pages={None: [shared_reel_in_posts]},
         reel_pages={None: [shared_reel_in_clips, reels_only_saved]},
         saved_state={"pk_shared": True},
@@ -614,3 +618,103 @@ async def test_resolves_reels_only_unknown_saved_flag_while_skipping_shared_reel
     assert set(client.unsave_calls) == {"pk_shared", "pk_only"}
     # Shared reel already scanned in posts pass must NEVER trigger a redundant detail lookup!
     assert detail_lookups == ["RONLY", "RONLY"]  # once in Pass 1, once in Pass 2 read-only verification
+
+
+async def test_resume_retries_reels_only_item_interrupted_during_detail_lookup(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    reels_only_saved = MediaItem(
+        media_pk="pk_only_retry",
+        code="RONLY_RETRY",
+        kind=MediaKind.REEL,
+        url="https://www.instagram.com/reel/RONLY_RETRY/",
+        has_viewer_saved=None,
+    )
+    saved_state = {"RONLY_RETRY": True}
+    detail_attempts = 0
+
+    class FlakyDetailClient(FakeInstagramClient):
+        async def fetch_reels_page(
+            self, user_id: str, max_id: str | None = None, page_size: int = 12
+        ) -> FeedPage:
+            return FeedPage(items=[reels_only_saved], next_max_id=None, more_available=False)
+
+        async def fetch_media_saved_status(self, code: str) -> bool:
+            nonlocal detail_attempts
+            detail_attempts += 1
+            if detail_attempts == 1:
+                raise InstagramSafetyAbort(
+                    AbortCode.RATE_LIMITED,
+                    "429 during reel detail lookup",
+                    retryable_read=False,
+                )
+            return saved_state.get(code, False)
+
+        async def unsave_media(self, media_pk: str) -> None:
+            await super().unsave_media(media_pk)
+            if media_pk == "pk_only_retry":
+                saved_state["RONLY_RETRY"] = False
+
+    client = FlakyDetailClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: []},
+        reel_pages={None: [reels_only_saved]},
+    )
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+    )
+
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=True)
+    first = await service.wait_for_run(run_id)
+    assert first.status == RunStatus.FAILED
+    assert first.abort_code == AbortCode.RATE_LIMITED
+    assert first.resumable is True
+    assert "pk_only_retry" not in store.get_seen_pks(run_id)
+
+    client.closed = False
+    service.resume_run(run_id, _session())
+    final = await service.wait_for_run(run_id)
+    assert final.status == RunStatus.SUCCESS
+    assert [i.media_pk for i in final.unsaved_items] == ["pk_only_retry"]
+    assert final.current_saved == CountBreakdown(total=0, posts=0, reels=0)
+
+
+async def test_non_resumable_checkpoint_abort_cannot_resume_and_stays_non_resumable_after_verify(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("1", True)]},
+        reel_pages={None: []},
+        unsave_errors={
+            "1": [
+                InstagramSafetyAbort(
+                    AbortCode.CHECKPOINT_REQUIRED,
+                    "checkpoint_required",
+                    retryable_read=False,
+                )
+            ]
+        },
+    )
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+    )
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=True)
+    aborted = await service.wait_for_run(run_id)
+    assert aborted.resumable is False
+    assert run_id not in service._tasks
+
+    with pytest.raises(RunNotResumableError):
+        service.resume_run(run_id, _session())
+
+    client.closed = False
+    service.start_verify_only(run_id, _session())
+    verified = await service.wait_for_run(run_id)
+    assert verified.resumable is False
+    assert run_id not in service._tasks

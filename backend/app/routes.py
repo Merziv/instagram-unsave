@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,6 +19,7 @@ from backend.app.models import (
     FirefoxProfileInfo,
     RunCreateRequest,
     RunReport,
+    SessionCookies,
     SessionSummary,
     SessionVerifyRequest,
     ShutdownRequest,
@@ -35,7 +36,11 @@ from backend.app.runtime_paths import (
     is_frozen,
 )
 from backend.app.self_update import stage_windows_self_update
-from backend.app.unsave_service import ActiveRunConflictError, UnsaveService
+from backend.app.unsave_service import (
+    ActiveRunConflictError,
+    RunNotResumableError,
+    UnsaveService,
+)
 from backend.app.updater import UpdateError
 from backend.app.version import APP_VERSION
 
@@ -435,11 +440,11 @@ async def stop_run(request: Request, run_id: str) -> dict[str, bool]:
     return {"stopped": service.request_stop(run_id)}
 
 
-@router.post("/runs/{run_id}/resume", response_model=RunReport)
-async def resume_run(
+def _start_existing_run_action(
     request: Request,
     run_id: str,
-    req: SessionVerifyRequest | None = Body(default=None),
+    req: SessionVerifyRequest | None,
+    action: Callable[[UnsaveService, str, SessionCookies], str],
 ) -> RunReport:
     payload = req or SessionVerifyRequest()
     store: RunStore = request.app.state.store
@@ -461,16 +466,30 @@ async def resume_run(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        service.resume_run(run_id, session)
+        action(service, run_id, session)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.") from exc
-    except ActiveRunConflictError as exc:
+    except (ActiveRunConflictError, RunNotResumableError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     report = store.get_report(run_id)
     if report is None:
         raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.")
     return report
+
+
+@router.post("/runs/{run_id}/resume", response_model=RunReport)
+async def resume_run(
+    request: Request,
+    run_id: str,
+    req: SessionVerifyRequest | None = Body(default=None),
+) -> RunReport:
+    return _start_existing_run_action(
+        request,
+        run_id,
+        req,
+        lambda svc, rid, sess: svc.resume_run(rid, sess),
+    )
 
 
 @router.post("/runs/{run_id}/verify", response_model=RunReport)
@@ -479,33 +498,9 @@ async def verify_run(
     run_id: str,
     req: SessionVerifyRequest | None = Body(default=None),
 ) -> RunReport:
-    payload = req or SessionVerifyRequest()
-    store: RunStore = request.app.state.store
-    service: UnsaveService = request.app.state.service
-    cookie_extractor = request.app.state.cookie_extractor
-
-    if store.get_report(run_id) is None:
-        raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.")
-
-    if service.has_active_run():
-        raise HTTPException(
-            status_code=409,
-            detail="Inna operacja jest już w toku. Zatrzymaj ją lub poczekaj na zakończenie.",
-        )
-
-    try:
-        session = cookie_extractor(payload.profile, payload.container)
-    except CookieExtractionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    try:
-        service.start_verify_only(run_id, session)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.") from exc
-    except ActiveRunConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    report = store.get_report(run_id)
-    if report is None:
-        raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.")
-    return report
+    return _start_existing_run_action(
+        request,
+        run_id,
+        req,
+        lambda svc, rid, sess: svc.start_verify_only(rid, sess),
+    )

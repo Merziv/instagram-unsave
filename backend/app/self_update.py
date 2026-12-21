@@ -46,6 +46,7 @@ def build_windows_swap_script(
     staged_exe: Path,
     current_pid: int,
     relaunch: bool = True,
+    log_path: Path | None = None,
 ) -> str:
     """Build a PowerShell 5.1 script that waits for PID exit and atomically swaps the executable."""
     if isinstance(current_pid, bool) or not isinstance(current_pid, int) or current_pid <= 0:
@@ -56,6 +57,7 @@ def build_windows_swap_script(
     current_escaped = _escape_ps_single_quoted(current_path_str)
     staged_escaped = _escape_ps_single_quoted(staged_path_str)
     backup_escaped = _escape_ps_single_quoted(f"{current_path_str}.bak")
+    log_escaped = _escape_ps_single_quoted(str(Path(log_path))) if log_path is not None else ""
 
     lines = [
         "$ErrorActionPreference = 'Stop'",
@@ -63,85 +65,116 @@ def build_windows_swap_script(
         f"$CurrentExe = '{current_escaped}'",
         f"$StagedExe = '{staged_escaped}'",
         f"$BackupExe = '{backup_escaped}'",
+        f"$LogFile = '{log_escaped}'",
         "",
-        "$Exited = $false",
-        "$Deadline = [DateTime]::UtcNow.AddSeconds(30)",
-        "while ([DateTime]::UtcNow -lt $Deadline) {",
-        "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) {",
-        "        $Exited = $true",
-        "        break",
-        "    }",
-        "    Start-Sleep -Milliseconds 250",
-        "}",
-        "if (-not $Exited -and (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) {",
-        "    exit 1",
-        "}",
-        "",
-        "$MovedToBackup = $false",
-        "for ($Attempt = 1; $Attempt -le 10; $Attempt++) {",
+        "function Write-UpdateLog([string]$Message) {",
+        "    if (-not $LogFile) { return }",
         "    try {",
-        "        Move-Item -LiteralPath $CurrentExe -Destination $BackupExe -Force -ErrorAction Stop",
-        "        $MovedToBackup = $true",
-        "        break",
-        "    } catch {",
-        "        if ($Attempt -lt 10) {",
-        "            Start-Sleep -Milliseconds 300",
-        "        }",
-        "    }",
-        "}",
-        "if (-not $MovedToBackup) {",
-        "    exit 1",
-        "}",
-        "",
-        "$MovedNewExe = $false",
-        "for ($Attempt = 1; $Attempt -le 5; $Attempt++) {",
-        "    try {",
-        "        Move-Item -LiteralPath $StagedExe -Destination $CurrentExe -Force -ErrorAction Stop",
-        "        $MovedNewExe = $true",
-        "        break",
-        "    } catch {",
-        "        if ($Attempt -lt 5) {",
-        "            Start-Sleep -Milliseconds 300",
-        "        }",
-        "    }",
-        "}",
-        "if (-not $MovedNewExe) {",
-        "    if (Test-Path -LiteralPath $BackupExe) {",
-        "        for ($RestoreAttempt = 1; $RestoreAttempt -le 5; $RestoreAttempt++) {",
-        "            try {",
-        "                Move-Item -LiteralPath $BackupExe -Destination $CurrentExe -Force -ErrorAction Stop",
-        "                break",
-        "            } catch {",
-        "                if ($RestoreAttempt -lt 5) {",
-        "                    Start-Sleep -Milliseconds 200",
-        "                }",
-        "            }",
-        "        }",
-        "    }",
-        "    exit 1",
-        "}",
-        "",
-        "for ($CleanupAttempt = 1; $CleanupAttempt -le 5; $CleanupAttempt++) {",
-        "    if (-not (Test-Path -LiteralPath $BackupExe)) {",
-        "        break",
-        "    }",
-        "    try {",
-        "        Remove-Item -LiteralPath $BackupExe -Force -ErrorAction Stop",
-        "        break",
-        "    } catch {",
-        "        if ($CleanupAttempt -lt 5) {",
-        "            Start-Sleep -Milliseconds 200",
-        "        }",
-        "    }",
+        "        $Stamp = [DateTime]::UtcNow.ToString('o')",
+        "        Add-Content -LiteralPath $LogFile -Value \"$Stamp $Message\" -Encoding UTF8 -ErrorAction SilentlyContinue",
+        "    } catch {}",
         "}",
     ]
 
     if relaunch:
-        lines.append("")
+        lines.extend(["", "function Start-AppRelaunch {"])
         for var_name in _PYINSTALLER_ENV_VARS_TO_CLEAR:
-            lines.append(f"Remove-Item Env:{var_name} -ErrorAction SilentlyContinue")
-        lines.append("$env:PYINSTALLER_RESET_ENVIRONMENT = '1'")
-        lines.append("Start-Process -FilePath $CurrentExe")
+            lines.append(f"    Remove-Item Env:{var_name} -ErrorAction SilentlyContinue")
+        lines.append("    $env:PYINSTALLER_RESET_ENVIRONMENT = '1'")
+        lines.append("    if (Test-Path -LiteralPath $CurrentExe) {")
+        lines.append("        Start-Process -FilePath $CurrentExe")
+        lines.append("    }")
+        lines.append("}")
+
+    lines.extend(
+        [
+            "",
+            "$Exited = $false",
+            "$Deadline = [DateTime]::UtcNow.AddSeconds(30)",
+            "while ([DateTime]::UtcNow -lt $Deadline) {",
+            "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) {",
+            "        $Exited = $true",
+            "        break",
+            "    }",
+            "    Start-Sleep -Milliseconds 250",
+            "}",
+            "if (-not $Exited -and (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) {",
+            "    Write-UpdateLog \"Timed out waiting for PID $TargetPid to exit.\"",
+            "    exit 1",
+            "}",
+            "",
+            "$MovedToBackup = $false",
+            "$LastError = ''",
+            "for ($Attempt = 1; $Attempt -le 10; $Attempt++) {",
+            "    try {",
+            "        Move-Item -LiteralPath $CurrentExe -Destination $BackupExe -Force -ErrorAction Stop",
+            "        $MovedToBackup = $true",
+            "        break",
+            "    } catch {",
+            "        $LastError = $_.Exception.Message",
+            "        if ($Attempt -lt 10) {",
+            "            Start-Sleep -Milliseconds 300",
+            "        }",
+            "    }",
+            "}",
+            "if (-not $MovedToBackup) {",
+            "    Write-UpdateLog \"Failed to move current executable to backup: $LastError\"",
+            *(["    Start-AppRelaunch"] if relaunch else []),
+            "    exit 1",
+            "}",
+            "",
+            "$MovedNewExe = $false",
+            "$LastError = ''",
+            "for ($Attempt = 1; $Attempt -le 5; $Attempt++) {",
+            "    try {",
+            "        Move-Item -LiteralPath $StagedExe -Destination $CurrentExe -Force -ErrorAction Stop",
+            "        $MovedNewExe = $true",
+            "        break",
+            "    } catch {",
+            "        $LastError = $_.Exception.Message",
+            "        if ($Attempt -lt 5) {",
+            "            Start-Sleep -Milliseconds 300",
+            "        }",
+            "    }",
+            "}",
+            "if (-not $MovedNewExe) {",
+            "    Write-UpdateLog \"Failed to install staged executable: $LastError\"",
+            "    if (Test-Path -LiteralPath $BackupExe) {",
+            "        for ($RestoreAttempt = 1; $RestoreAttempt -le 5; $RestoreAttempt++) {",
+            "            try {",
+            "                Move-Item -LiteralPath $BackupExe -Destination $CurrentExe -Force -ErrorAction Stop",
+            "                Write-UpdateLog 'Rolled back previous executable from backup.'",
+            "                break",
+            "            } catch {",
+            "                if ($RestoreAttempt -lt 5) {",
+            "                    Start-Sleep -Milliseconds 200",
+            "                }",
+            "            }",
+            "        }",
+            "    }",
+            *(["    Start-AppRelaunch"] if relaunch else []),
+            "    exit 1",
+            "}",
+            "",
+            "for ($CleanupAttempt = 1; $CleanupAttempt -le 5; $CleanupAttempt++) {",
+            "    if (-not (Test-Path -LiteralPath $BackupExe)) {",
+            "        break",
+            "    }",
+            "    try {",
+            "        Remove-Item -LiteralPath $BackupExe -Force -ErrorAction Stop",
+            "        break",
+            "    } catch {",
+            "        if ($CleanupAttempt -lt 5) {",
+            "            Start-Sleep -Milliseconds 200",
+            "        }",
+            "    }",
+            "}",
+        ]
+    )
+
+    if relaunch:
+        lines.append("")
+        lines.append("Start-AppRelaunch")
 
     lines.append("exit 0")
     return "\r\n".join(lines) + "\r\n"
@@ -158,15 +191,16 @@ def stage_windows_self_update(
 ) -> Path:
     """Write apply_update.ps1 into updates_dir and launch it as a detached process."""
     pid = os.getpid() if current_pid is None else current_pid
+    target_updates_dir = Path(updates_dir)
+    target_updates_dir.mkdir(parents=True, exist_ok=True)
+
     script_content = build_windows_swap_script(
         Path(current_exe),
         Path(staged_exe),
         pid,
         relaunch=relaunch,
+        log_path=target_updates_dir / "apply_update.log",
     )
-
-    target_updates_dir = Path(updates_dir)
-    target_updates_dir.mkdir(parents=True, exist_ok=True)
 
     script_path = target_updates_dir / "apply_update.ps1"
     script_path.write_text(script_content, encoding="utf-8-sig")

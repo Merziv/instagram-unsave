@@ -7,10 +7,12 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.app.firefox_cookies import extract_instagram_cookies, list_firefox_profiles
@@ -37,6 +39,8 @@ _ALLOWED_ORIGINS = [
     "http://127.0.0.1:5173",
     "http://localhost:5173",
 ]
+_ALLOWED_ORIGINS_SET = frozenset(_ALLOWED_ORIGINS)
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
 
 
 def _default_client_factory(session: SessionCookies) -> InstagramClient:
@@ -72,6 +76,7 @@ def create_app(
     )
 
     store = RunStore(resolved_db)
+    store.recover_interrupted_runs()
     service = UnsaveService(
         store=store,
         client_factory=resolved_client_factory,
@@ -123,6 +128,37 @@ def create_app(
         allow_headers=["Content-Type", "Accept"],
     )
 
+    @application.middleware("http")
+    async def guard_local_api_requests(request: Request, call_next: Callable[..., Any]) -> Any:
+        if request.url.path.startswith("/api/"):
+            host_header = (request.headers.get("host") or "").strip()
+            if host_header:
+                hostname = (urlsplit(f"//{host_header}").hostname or "").lower()
+                if hostname not in _LOCAL_HOSTS:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Niedozwolony nagłówek Host."},
+                    )
+
+            if request.method == "POST":
+                sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+                if sec_fetch_site == "cross-site":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Odrzucono żądanie POST cross-site."},
+                    )
+
+                origin = (request.headers.get("origin") or "").strip()
+                if origin:
+                    same_origin = f"{request.url.scheme}://{host_header}" if host_header else ""
+                    if origin not in _ALLOWED_ORIGINS_SET and origin != same_origin:
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": "Odrzucono żądanie POST z niedozwolonego źródła Origin."},
+                        )
+
+        return await call_next(request)
+
     application.include_router(router)
 
     if resolved_dist.is_dir():
@@ -135,7 +171,5 @@ def create_app(
     return application
 
 
-app = create_app()
-
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run("backend.app.main:create_app", host="127.0.0.1", port=8000, factory=True)

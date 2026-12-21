@@ -5,11 +5,10 @@ from __future__ import annotations
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
 
 from backend.app.models import (
     AbortCode,
@@ -23,6 +22,7 @@ from backend.app.models import (
     SavedItemRecord,
     VerificationReport,
     VerificationStatus,
+    utc_now_iso,
 )
 
 _UNSET = object()
@@ -35,10 +35,6 @@ _RED_STATUSES = frozenset(
         ItemStatus.DETECTED_NOT_ATTEMPTED,
     }
 )
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _count_breakdown(items: list[SavedItemRecord]) -> CountBreakdown:
@@ -58,7 +54,6 @@ class RunCheckpoint:
     reels_done: bool
     verify_after: bool
     safety_preset: SafetyPresetName
-    seen_pks: set[str]
 
 
 class RunStore:
@@ -144,7 +139,7 @@ class RunStore:
         verify_after: bool,
     ) -> str:
         run_id = uuid.uuid4().hex
-        now = _utc_now_iso()
+        now = utc_now_iso()
         initial_verification = VerificationReport().model_dump_json()
         with self._connect() as conn:
             conn.execute(
@@ -237,7 +232,7 @@ class RunStore:
             values.append(finished_at)
 
         assignments.append("updated_at = ?")
-        values.append(_utc_now_iso())
+        values.append(utc_now_iso())
         values.append(run_id)
 
         sql = f"UPDATE runs SET {', '.join(assignments)} WHERE run_id = ?"
@@ -253,6 +248,26 @@ class RunStore:
                 (run_id, media_pk, kind.value),
             )
             return cur.rowcount > 0
+
+    def record_seen_media_batch(
+        self, run_id: str, items: Sequence[tuple[str, MediaKind]]
+    ) -> int:
+        if not items:
+            return 0
+        with self._connect() as conn:
+            before = conn.total_changes
+            conn.executemany(
+                "INSERT OR IGNORE INTO seen_media (run_id, media_pk, kind) VALUES (?, ?, ?)",
+                [(run_id, media_pk, kind.value) for media_pk, kind in items],
+            )
+            return conn.total_changes - before
+
+    def get_seen_pks(self, run_id: str) -> set[str]:
+        with self._connect() as conn:
+            seen_rows = conn.execute(
+                "SELECT media_pk FROM seen_media WHERE run_id = ?", (run_id,)
+            ).fetchall()
+        return {r["media_pk"] for r in seen_rows}
 
     def upsert_saved_item(self, run_id: str, item: SavedItemRecord) -> None:
         with self._connect() as conn:
@@ -295,7 +310,7 @@ class RunStore:
         with self._connect() as conn:
             cur = conn.execute(
                 "UPDATE runs SET verification_json = ?, updated_at = ? WHERE run_id = ?",
-                (verification.model_dump_json(), _utc_now_iso(), run_id),
+                (verification.model_dump_json(), utc_now_iso(), run_id),
             )
             if cur.rowcount == 0:
                 raise KeyError(f"Run '{run_id}' not found.")
@@ -309,7 +324,7 @@ class RunStore:
         abort_reason: str | None = None,
         resumable: bool = False,
     ) -> None:
-        now = _utc_now_iso()
+        now = utc_now_iso()
         with self._connect() as conn:
             cur = conn.execute(
                 """
@@ -337,14 +352,71 @@ class RunStore:
             if cur.rowcount == 0:
                 raise KeyError(f"Run '{run_id}' not found.")
 
+    def recover_interrupted_runs(self) -> int:
+        """Mark stale 'running' rows from a prior crash/forced exit as aborted and resumable."""
+        now = utc_now_iso()
+        reason = (
+            "Operacja została przerwana przez zamknięcie lub restart aplikacji. "
+            "Możesz wznowić ją od ostatniego punktu zatrzymania."
+        )
+        green_values = tuple(s.value for s in _GREEN_STATUSES)
+        with self._connect() as conn:
+            stale_rows = conn.execute(
+                "SELECT run_id, verification_json FROM runs WHERE status = ?",
+                (RunStatus.RUNNING.value,),
+            ).fetchall()
+            if not stale_rows:
+                return 0
+            for row in stale_rows:
+                rid = row["run_id"]
+                has_unsaved = (
+                    conn.execute(
+                        "SELECT 1 FROM saved_items WHERE run_id = ? AND status IN (?, ?) LIMIT 1",
+                        (rid, green_values[0], green_values[1]),
+                    ).fetchone()
+                    is not None
+                )
+                recovered_status = (
+                    RunStatus.PARTIAL_SUCCESS if has_unsaved else RunStatus.FAILED
+                )
+                verification = VerificationReport.model_validate_json(
+                    row["verification_json"]
+                )
+                if verification.status == VerificationStatus.PENDING:
+                    verification = VerificationReport(
+                        status=VerificationStatus.SKIPPED_ABORT
+                    )
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = ?,
+                        phase = ?,
+                        abort_code = ?,
+                        abort_reason = ?,
+                        resumable = 1,
+                        verification_json = ?,
+                        updated_at = ?,
+                        finished_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        recovered_status.value,
+                        RunPhase.ABORTED.value,
+                        AbortCode.NETWORK_ERROR.value,
+                        reason,
+                        verification.model_dump_json(),
+                        now,
+                        now,
+                        rid,
+                    ),
+                )
+        return len(stale_rows)
+
     def get_checkpoint(self, run_id: str) -> RunCheckpoint:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Run '{run_id}' not found.")
-            seen_rows = conn.execute(
-                "SELECT media_pk FROM seen_media WHERE run_id = ?", (run_id,)
-            ).fetchall()
 
         return RunCheckpoint(
             run_id=row["run_id"],
@@ -356,7 +428,6 @@ class RunStore:
             reels_done=bool(row["reels_done"]),
             verify_after=bool(row["verify_after"]),
             safety_preset=SafetyPresetName(row["safety_preset"]),
-            seen_pks={r["media_pk"] for r in seen_rows},
         )
 
     def _build_report(
@@ -433,11 +504,20 @@ class RunStore:
                 "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-            reports: list[RunReport] = []
-            for run_row in run_rows:
-                item_rows = conn.execute(
-                    "SELECT * FROM saved_items WHERE run_id = ? ORDER BY rowid ASC",
-                    (run_row["run_id"],),
-                ).fetchall()
-                reports.append(self._build_report(run_row, item_rows))
-        return reports
+            if not run_rows:
+                return []
+            run_ids = [row["run_id"] for row in run_rows]
+            placeholders = ", ".join("?" for _ in run_ids)
+            all_item_rows = conn.execute(
+                f"SELECT * FROM saved_items WHERE run_id IN ({placeholders}) ORDER BY rowid ASC",
+                run_ids,
+            ).fetchall()
+
+        items_by_run: dict[str, list[sqlite3.Row]] = {}
+        for item_row in all_item_rows:
+            items_by_run.setdefault(item_row["run_id"], []).append(item_row)
+
+        return [
+            self._build_report(run_row, items_by_run.get(run_row["run_id"], []))
+            for run_row in run_rows
+        ]

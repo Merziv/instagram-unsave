@@ -49,7 +49,6 @@ class _BlockingClient:
         return ProfileInfo(
             user_id="555",
             username=username,
-            media_count=0,
             is_private=False,
             followed_by_viewer=True,
         )

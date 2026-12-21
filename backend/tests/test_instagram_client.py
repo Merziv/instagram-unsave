@@ -14,6 +14,7 @@ from backend.app.instagram_client import (
     HttpResponse,
     InstagramClient,
     ProfileInfo,
+    clear_cdn_ops_cache,
 )
 from backend.app.models import AbortCode, MediaKind, SessionCookies
 from backend.app.rate_limiter import InstagramSafetyAbort
@@ -170,7 +171,6 @@ async def test_fetches_profile_posts_and_reels_with_canonical_urls_and_csrf_rota
     assert profile == ProfileInfo(
         user_id="555",
         username="creator",
-        media_count=1200,
         is_private=False,
         followed_by_viewer=True,
     )
@@ -374,6 +374,7 @@ async def test_get_profile_maps_404_and_null_user_to_profile_not_found() -> None
 
 
 async def test_discovers_live_relay_ops_from_static_cdn_js_when_enabled() -> None:
+    clear_cdn_ops_cache()
     js_url = "https://static.cdninstagram.com/rsrc.php/v4/test_bundle.js"
     js_body = (
         '__d("PolarisProfilePostsQuery_instagramRelayOperation",[],(function(t,n,r,o,a,i){a.exports="99999999999999999"}),null);'
@@ -383,15 +384,81 @@ async def test_discovers_live_relay_ops_from_static_cdn_js_when_enabled() -> Non
         [
             _html_bootstrap(profile_id="555", js_url=js_url),
             HttpResponse(200, {"content-type": "application/javascript"}, js_body, {}),
-            _gql_resp({"data": {"user": {"pk": "555", "username": "creator", "media_count": 1, "is_private": False}}}),
+            _gql_resp({"data": {"user": {"pk": "555", "username": "creator", "is_private": False}}}),
         ]
     )
-    client = InstagramClient(_session(), transport=transport, discover_cdn_ops=True)
-    await client.get_profile("creator")
+    try:
+        client = InstagramClient(_session(), transport=transport, discover_cdn_ops=True)
+        await client.get_profile("creator")
 
-    assert client._ops["PolarisProfilePostsQuery"] == "99999999999999999"
-    assert client._providers["PolarisProfilePostsQuery"] == ["CustomFlag"]
-    assert transport.calls[1]["cookies"] == {}  # CDN fetch sends no Instagram cookies!
+        assert client._ops["PolarisProfilePostsQuery"] == "99999999999999999"
+        assert client._providers["PolarisProfilePostsQuery"] == ["CustomFlag"]
+        assert transport.calls[1]["cookies"] == {}
+
+        transport2 = MockTransport(
+            [
+                _html_bootstrap(profile_id="555", js_url=js_url),
+                _gql_resp({"data": {"user": {"pk": "555", "username": "creator", "is_private": False}}}),
+            ]
+        )
+        client2 = InstagramClient(_session(), transport=transport2, discover_cdn_ops=True)
+        await client2.get_profile("creator")
+        assert client2._ops["PolarisProfilePostsQuery"] == "99999999999999999"
+        assert client2._providers["PolarisProfilePostsQuery"] == ["CustomFlag"]
+        assert len(transport2.calls) == 2
+    finally:
+        clear_cdn_ops_cache()
+
+
+async def test_graphql_partial_null_errors_and_missing_connection_raise_abort() -> None:
+    transport = MockTransport(
+        [
+            _html_bootstrap(profile_id=None),
+            _gql_resp(
+                {
+                    "data": {"xdt_api__v1__feed__user_timeline_graphql_connection": None},
+                    "errors": [{"message": "Transient GraphQL failure"}],
+                }
+            ),
+            _gql_resp({"data": {"unexpected_field": {}}}),
+            _gql_resp({"data": {"fetch__XDTUserDict": None}}),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+    client.set_target_username("555", "creator")
+
+    with pytest.raises(InstagramSafetyAbort) as exc_partial:
+        await client.fetch_posts_page("555")
+    assert exc_partial.value.code == AbortCode.NETWORK_ERROR
+    assert "Transient GraphQL failure" in exc_partial.value.reason
+
+    with pytest.raises(InstagramSafetyAbort) as exc_posts_missing:
+        await client.fetch_posts_page("555")
+    assert exc_posts_missing.value.code == AbortCode.NETWORK_ERROR
+
+    with pytest.raises(InstagramSafetyAbort) as exc_reels_missing:
+        await client.fetch_reels_page("555")
+    assert exc_reels_missing.value.code == AbortCode.NETWORK_ERROR
+
+
+async def test_missing_lsd_or_dtsg_tokens_aborts_after_single_bootstrap() -> None:
+    transport = MockTransport(
+        [
+            HttpResponse(
+                200,
+                {"content-type": "text/html; charset=utf-8"},
+                '<html><script>["LSD",[],{"token":"only_lsd"}]</script></html>',
+                {},
+            ),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+    client.set_target_username("555", "creator")
+
+    with pytest.raises(InstagramSafetyAbort) as exc:
+        await client.fetch_posts_page("555")
+    assert exc.value.code == AbortCode.SESSION_EXPIRED
+    assert len(transport.calls) == 1
 
 
 async def test_aclose_clears_cookies_and_wraps_transport_errors() -> None:

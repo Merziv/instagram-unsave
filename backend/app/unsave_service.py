@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import TypeVar
 
 from backend.app.instagram_client import FeedPage, InstagramClient
@@ -24,6 +23,7 @@ from backend.app.models import (
     SessionCookies,
     VerificationReport,
     VerificationStatus,
+    utc_now_iso,
 )
 from backend.app.rate_limiter import InstagramSafetyAbort, RateGovernor
 from backend.app.run_store import RunStore
@@ -41,12 +41,12 @@ _RESUMABLE_ABORT_CODES = frozenset(
 )
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 class ActiveRunConflictError(Exception):
     """Raised when attempting to start/resume/verify while another run is active."""
+
+
+class RunNotResumableError(Exception):
+    """Raised when attempting to resume a completed or safety-blocked run."""
 
 
 class _UserCancelledError(Exception):
@@ -144,6 +144,13 @@ class UnsaveService:
 
     def resume_run(self, run_id: str, session: SessionCookies) -> str:
         self._ensure_no_active_run()
+        report = self._store.get_report(run_id)
+        if report is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+        if not report.resumable:
+            raise RunNotResumableError(
+                "Tej operacji nie można wznowić (została już zakończona lub zatrzymana ze względów bezpieczeństwa konta)."
+            )
         checkpoint = self._store.get_checkpoint(run_id)
         self._store.update_progress(
             run_id,
@@ -163,7 +170,9 @@ class UnsaveService:
 
     def start_verify_only(self, run_id: str, session: SessionCookies) -> str:
         self._ensure_no_active_run()
-        self._store.get_checkpoint(run_id)
+        report = self._store.get_report(run_id)
+        if report is None:
+            raise KeyError(f"Run '{run_id}' not found.")
         self._store.update_progress(
             run_id,
             status=RunStatus.RUNNING,
@@ -175,7 +184,12 @@ class UnsaveService:
         self._store.update_verification(
             run_id, VerificationReport(status=VerificationStatus.PENDING)
         )
-        self._launch_task(run_id, self._execute_verify_only(run_id, session))
+        self._launch_task(
+            run_id,
+            self._execute_verify_only(
+                run_id, session, preserve_resumable=report.resumable
+            ),
+        )
         return run_id
 
     @property
@@ -495,6 +509,7 @@ class UnsaveService:
         is_reels: bool,
         target_user_id: str,
         initial_cursor: str | None,
+        seen_pks: set[str],
         client: InstagramClient,
         governor: RateGovernor,
         cancel_event: asyncio.Event,
@@ -537,48 +552,63 @@ class UnsaveService:
                     state,
                 )
 
-            for item in page.items:
-                if cancel_event.is_set():
-                    raise _UserCancelledError()
+            pending_seen: list[tuple[str, MediaKind]] = []
+            try:
+                for item in page.items:
+                    if cancel_event.is_set():
+                        raise _UserCancelledError()
 
-                is_new = self._store.record_seen_media(run_id, item.media_pk, item.kind)
-                if is_new:
-                    if item.kind == MediaKind.REEL:
-                        state.scanned_reels += 1
+                    already_seen = item.media_pk in seen_pks
+                    if already_seen and is_reels:
+                        # Already scanned (and unsaved if needed) during the main posts grid pass or prior resume.
+                        continue
+
+                    if item.media_pk in state.unsaved_pks:
+                        if not already_seen:
+                            seen_pks.add(item.media_pk)
+                            pending_seen.append((item.media_pk, item.kind))
+                            if item.kind == MediaKind.REEL:
+                                state.scanned_reels += 1
+                            else:
+                                state.scanned_posts += 1
+                        continue
+
+                    if item.has_viewer_saved is None:
+                        is_saved = await self._call_read_with_backoff(
+                            run_id,
+                            lambda code=item.code: client.fetch_media_saved_status(code),
+                            governor,
+                            cancel_event,
+                            state,
+                        )
                     else:
-                        state.scanned_posts += 1
-                elif is_reels:
-                    # Already scanned (and unsaved if needed) during the main posts grid pass.
-                    continue
+                        is_saved = item.has_viewer_saved
 
-                if item.media_pk in state.unsaved_pks:
-                    continue
+                    if not already_seen:
+                        seen_pks.add(item.media_pk)
+                        pending_seen.append((item.media_pk, item.kind))
+                        if item.kind == MediaKind.REEL:
+                            state.scanned_reels += 1
+                        else:
+                            state.scanned_posts += 1
 
-                if item.has_viewer_saved is None:
-                    is_saved = await self._call_read_with_backoff(
+                    if not is_saved:
+                        continue
+
+                    await self._unsave_item(
                         run_id,
-                        lambda code=item.code: client.fetch_media_saved_status(code),
+                        item.media_pk,
+                        item.code,
+                        item.kind,
+                        item.url,
+                        client,
                         governor,
                         cancel_event,
                         state,
                     )
-                else:
-                    is_saved = item.has_viewer_saved
-
-                if not is_saved:
-                    continue
-
-                await self._unsave_item(
-                    run_id,
-                    item.media_pk,
-                    item.code,
-                    item.kind,
-                    item.url,
-                    client,
-                    governor,
-                    cancel_event,
-                    state,
-                )
+            finally:
+                if pending_seen:
+                    self._store.record_seen_media_batch(run_id, pending_seen)
 
             has_next = bool(
                 page.more_available
@@ -834,10 +864,53 @@ class UnsaveService:
             scanned_reels=v_scanned_reels,
             discrepancy_urls=discrepancy_urls,
             error=None,
-            verified_at=_utc_now_iso(),
+            verified_at=utc_now_iso(),
         )
         self._store.update_verification(run_id, verification)
         return verification
+
+    def _finalize_verification_error(
+        self,
+        run_id: str,
+        exc: BaseException,
+        *,
+        resumable: bool,
+    ) -> None:
+        if isinstance(exc, _UserCancelledError):
+            verification_status = VerificationStatus.SKIPPED_ABORT
+            abort_code = AbortCode.USER_CANCELLED
+            reason = "Weryfikacja read-only została zatrzymana przez użytkownika."
+        elif isinstance(exc, InstagramSafetyAbort):
+            verification_status = VerificationStatus.FAILED
+            abort_code = (
+                AbortCode.VERIFICATION_FAILED
+                if exc.code == AbortCode.NETWORK_ERROR
+                else exc.code
+            )
+            reason = exc.reason
+        else:
+            verification_status = VerificationStatus.FAILED
+            abort_code = AbortCode.VERIFICATION_FAILED
+            reason = f"Błąd podczas weryfikacji read-only: {exc}"
+
+        self._store.update_verification(
+            run_id,
+            VerificationReport(status=verification_status, error=reason),
+        )
+        final_status = self._derive_final_status(
+            run_id,
+            aborted=True,
+            verify_after=True,
+            verification_status=verification_status,
+        )
+        self._store.finalize_run(
+            run_id,
+            final_status,
+            RunPhase.ABORTED,
+            abort_code,
+            reason,
+            resumable=resumable,
+        )
 
     def _derive_final_status(
         self,
@@ -878,6 +951,7 @@ class UnsaveService:
             self._active_run_id = None
             self._active_task = None
         self._cancel_events.pop(run_id, None)
+        self._tasks.pop(run_id, None)
 
     async def _execute_scan_and_unsave(
         self, run_id: str, session: SessionCookies
@@ -933,12 +1007,15 @@ class UnsaveService:
                         state,
                     )
 
+            seen_pks = self._store.get_seen_pks(run_id)
+
             if not checkpoint.posts_done:
                 await self._scan_feed_pass(
                     run_id,
                     is_reels=False,
                     target_user_id=target_user_id,
                     initial_cursor=checkpoint.posts_cursor,
+                    seen_pks=seen_pks,
                     client=client,
                     governor=governor,
                     cancel_event=cancel_event,
@@ -951,6 +1028,7 @@ class UnsaveService:
                     is_reels=True,
                     target_user_id=target_user_id,
                     initial_cursor=checkpoint.reels_cursor,
+                    seen_pks=seen_pks,
                     client=client,
                     governor=governor,
                     cancel_event=cancel_event,
@@ -967,78 +1045,8 @@ class UnsaveService:
                         cancel_event,
                         state,
                     )
-                except _UserCancelledError:
-                    reason = "Weryfikacja read-only została zatrzymana przez użytkownika."
-                    self._store.update_verification(
-                        run_id,
-                        VerificationReport(
-                            status=VerificationStatus.SKIPPED_ABORT, error=reason
-                        ),
-                    )
-                    final_status = self._derive_final_status(
-                        run_id,
-                        aborted=True,
-                        verify_after=True,
-                        verification_status=VerificationStatus.SKIPPED_ABORT,
-                    )
-                    self._store.finalize_run(
-                        run_id,
-                        final_status,
-                        RunPhase.ABORTED,
-                        AbortCode.USER_CANCELLED,
-                        reason,
-                        resumable=False,
-                    )
-                    return
-                except InstagramSafetyAbort as exc:
-                    self._store.update_verification(
-                        run_id,
-                        VerificationReport(
-                            status=VerificationStatus.FAILED, error=exc.reason
-                        ),
-                    )
-                    abort_code = (
-                        AbortCode.VERIFICATION_FAILED
-                        if exc.code == AbortCode.NETWORK_ERROR
-                        else exc.code
-                    )
-                    final_status = self._derive_final_status(
-                        run_id,
-                        aborted=True,
-                        verify_after=True,
-                        verification_status=VerificationStatus.FAILED,
-                    )
-                    self._store.finalize_run(
-                        run_id,
-                        final_status,
-                        RunPhase.ABORTED,
-                        abort_code,
-                        exc.reason,
-                        resumable=False,
-                    )
-                    return
-                except Exception as exc:
-                    reason = f"Błąd podczas weryfikacji read-only: {exc}"
-                    self._store.update_verification(
-                        run_id,
-                        VerificationReport(
-                            status=VerificationStatus.FAILED, error=reason
-                        ),
-                    )
-                    final_status = self._derive_final_status(
-                        run_id,
-                        aborted=True,
-                        verify_after=True,
-                        verification_status=VerificationStatus.FAILED,
-                    )
-                    self._store.finalize_run(
-                        run_id,
-                        final_status,
-                        RunPhase.ABORTED,
-                        AbortCode.VERIFICATION_FAILED,
-                        reason,
-                        resumable=False,
-                    )
+                except (_UserCancelledError, InstagramSafetyAbort, Exception) as exc:
+                    self._finalize_verification_error(run_id, exc, resumable=False)
                     return
 
                 final_status = self._derive_final_status(
@@ -1156,14 +1164,17 @@ class UnsaveService:
                 self._finish_and_notify(run_id, state)
 
     async def _execute_verify_only(
-        self, run_id: str, session: SessionCookies
+        self,
+        run_id: str,
+        session: SessionCookies,
+        *,
+        preserve_resumable: bool = False,
     ) -> None:
         checkpoint = self._store.get_checkpoint(run_id)
         client = self._client_factory(session)
         governor = self._governor_factory(checkpoint.safety_preset)
         cancel_event = self._cancel_events[run_id]
         state = self._init_state_from_report(run_id, RunPhase.VERIFYING)
-        still_resumable = not (checkpoint.posts_done and checkpoint.reels_done)
 
         try:
             target_user_id = await self._resolve_target_user_id(
@@ -1195,71 +1206,11 @@ class UnsaveService:
                 RunPhase.COMPLETED,
                 abort_code=None,
                 abort_reason=None,
-                resumable=still_resumable and final_status != RunStatus.SUCCESS,
+                resumable=preserve_resumable and final_status != RunStatus.SUCCESS,
             )
-        except _UserCancelledError:
-            reason = "Weryfikacja read-only została zatrzymana przez użytkownika."
-            self._store.update_verification(
-                run_id,
-                VerificationReport(status=VerificationStatus.SKIPPED_ABORT, error=reason),
-            )
-            final_status = self._derive_final_status(
-                run_id,
-                aborted=True,
-                verify_after=True,
-                verification_status=VerificationStatus.SKIPPED_ABORT,
-            )
-            self._store.finalize_run(
-                run_id,
-                final_status,
-                RunPhase.ABORTED,
-                AbortCode.USER_CANCELLED,
-                reason,
-                resumable=still_resumable,
-            )
-        except InstagramSafetyAbort as exc:
-            self._store.update_verification(
-                run_id,
-                VerificationReport(status=VerificationStatus.FAILED, error=exc.reason),
-            )
-            abort_code = (
-                AbortCode.VERIFICATION_FAILED
-                if exc.code == AbortCode.NETWORK_ERROR
-                else exc.code
-            )
-            final_status = self._derive_final_status(
-                run_id,
-                aborted=True,
-                verify_after=True,
-                verification_status=VerificationStatus.FAILED,
-            )
-            self._store.finalize_run(
-                run_id,
-                final_status,
-                RunPhase.ABORTED,
-                abort_code,
-                exc.reason,
-                resumable=still_resumable,
-            )
-        except Exception as exc:
-            reason = f"Błąd podczas weryfikacji read-only: {exc}"
-            self._store.update_verification(
-                run_id,
-                VerificationReport(status=VerificationStatus.FAILED, error=reason),
-            )
-            final_status = self._derive_final_status(
-                run_id,
-                aborted=True,
-                verify_after=True,
-                verification_status=VerificationStatus.FAILED,
-            )
-            self._store.finalize_run(
-                run_id,
-                final_status,
-                RunPhase.ABORTED,
-                AbortCode.VERIFICATION_FAILED,
-                reason,
-                resumable=still_resumable,
+        except (_UserCancelledError, InstagramSafetyAbort, Exception) as exc:
+            self._finalize_verification_error(
+                run_id, exc, resumable=preserve_resumable
             )
         finally:
             try:

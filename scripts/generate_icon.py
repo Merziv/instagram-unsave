@@ -67,31 +67,21 @@ def _sdf_segment(px: float, py: float, ax: float, ay: float, bx: float, by: floa
 
 
 def _sdf_triangle_notch(px: float, py: float) -> float:
-    # Bottom V-notch cut out of the bookmark ribbon: vertices (74, 206), (128, 164), (182, 206)
-    # Return negative inside the cutout notch, positive outside.
-    # Mirror horizontally around x=128
+    # Negative inside the bottom V-notch cutout, positive outside.
     mx = abs(px - 128.0)
-    # Line from (0, 164) to (54, 206): y_edge = 164 + (42/54)*mx
-    # Below y_edge and below y=212 is inside the notch
     dx, dy = 54.0, 42.0
     length = math.hypot(dx, dy)
-    # Normal pointing inward (down-left in mirrored coords): (-dy, dx) / length
-    signed_edge = (-(mx) * dy + (py - 164.0) * dx) / length
-    # Wait: at (mx=0, py=190): signed_edge = +26*54/length > 0 (inside notch)
-    # At (mx=30, py=164): signed_edge = -30*42/length < 0 (outside notch, inside ribbon)
+    signed_edge = (-mx * dy + (py - 164.0) * dx) / length
     return -signed_edge
 
 
 def _sdf_bookmark(px: float, py: float) -> float:
-    # Outer rounded rectangle of bookmark: x in [68, 188], y in [58, 204], r=16
     box = _sdf_rounded_box(px, py, 128.0, 131.0, 60.0, 73.0, 16.0)
-    # Subtract the bottom V-notch: intersection of box with complement of notch
-    notch_dist = _sdf_triangle_notch(px, py)  # negative inside notch
+    notch_dist = _sdf_triangle_notch(px, py)
     return max(box, -notch_dist)
 
 
 def _bg_gradient(px: float, py: float) -> tuple[float, float, float]:
-    # Diagonal gradient from bottom-left (28, 228) to top-right (228, 28)
     dx, dy = 200.0, -200.0
     t = _clamp(((px - 28.0) * dx + (py - 228.0) * dy) / (dx * dx + dy * dy))
     stops = (
@@ -114,7 +104,6 @@ def _bg_gradient(px: float, py: float) -> tuple[float, float, float]:
 
 
 def _render_rgba(size: int) -> bytes:
-    # 4x4 supersampling for small sizes, 2x2 for large sizes -> crisp AA everywhere
     samples = 4 if size <= 64 else 2
     inv_s = 1.0 / samples
     inv_n = 1.0 / (samples * samples)
@@ -136,7 +125,6 @@ def _render_rgba(size: int) -> bytes:
                     bg_alpha = _clamp(0.5 - d_bg)
                     cr, cg, cb = _bg_gradient(px, py)
 
-                    # Subtle top-weighted inner glass rim
                     if -6.0 <= d_bg <= 0.0:
                         rim_t = _clamp(1.0 - (py - 8.0) / 240.0)
                         rim_a = (0.04 + 0.24 * rim_t) * _clamp(1.0 - abs(d_bg + 2.5) / 2.2)
@@ -144,7 +132,6 @@ def _render_rgba(size: int) -> bytes:
                         cg = _lerp(cg, 255.0, rim_a)
                         cb = _lerp(cb, 255.0, rim_a)
 
-                    # Subtle drop shadow under white glyph for crisp depth
                     d_slash_sh = _sdf_segment(px, py - 4.0, 60.0, 60.0, 196.0, 196.0) - 9.0
                     d_bm_sh = _sdf_bookmark(px, py - 4.0)
                     d_glyph_sh = min(d_slash_sh, d_bm_sh)
@@ -154,12 +141,10 @@ def _render_rgba(size: int) -> bytes:
                         cg *= 1.0 - sh_a
                         cb *= 1.0 - sh_a
 
-                    # Bookmark ribbon masked by diagonal knockout channel
                     d_cut = _sdf_segment(px, py, 58.0, 58.0, 198.0, 198.0) - 17.5
                     d_bm = max(_sdf_bookmark(px, py), -d_cut)
                     bm_alpha = _clamp(0.5 - d_bm)
 
-                    # Crisp white diagonal unsave slash
                     d_slash = _sdf_segment(px, py, 60.0, 60.0, 196.0, 196.0) - 9.2
                     slash_alpha = _clamp(0.5 - d_slash)
 

@@ -231,7 +231,12 @@ def classify_response_error(
             retryable_read=False,
         )
 
-    if gql_errors and not body.get("data"):
+    data_val = body.get("data")
+    data_empty = (
+        not data_val
+        or (isinstance(data_val, dict) and all(v is None for v in data_val.values()))
+    )
+    if gql_errors and data_empty:
         detail = gql_messages[0] if gql_messages else "błąd GraphQL"
         return InstagramSafetyAbort(
             AbortCode.NETWORK_ERROR,

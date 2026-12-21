@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -175,11 +176,24 @@ class CurlCffiTransport:
             await session.close()
 
 
+_CDN_OPS_CACHE_TTL_SECONDS = 3600.0
+_CDN_OPS_CACHE: dict[str, str] = {}
+_CDN_PROVIDERS_CACHE: dict[str, list[str]] = {}
+_CDN_CACHE_EXPIRES_AT: float = 0.0
+
+
+def clear_cdn_ops_cache() -> None:
+    """Clear process-level cached Relay doc_ids and providers."""
+    global _CDN_CACHE_EXPIRES_AT
+    _CDN_OPS_CACHE.clear()
+    _CDN_PROVIDERS_CACHE.clear()
+    _CDN_CACHE_EXPIRES_AT = 0.0
+
+
 @dataclass(frozen=True)
 class ProfileInfo:
     user_id: str
     username: str
-    media_count: int
     is_private: bool
     followed_by_viewer: bool
 
@@ -254,9 +268,15 @@ class InstagramClient:
         self._providers: dict[str, list[str]] = {
             k: list(v) for k, v in DEFAULT_RELAY_PROVIDERS.items()
         }
+        self._cdn_ops_ready: bool = False
+        if self._discover_cdn_ops and time.monotonic() < _CDN_CACHE_EXPIRES_AT:
+            self._ops.update(_CDN_OPS_CACHE)
+            for name, pvs in _CDN_PROVIDERS_CACHE.items():
+                self._providers[name] = list(pvs)
+            self._cdn_ops_ready = True
         self._lsd: str = ""
         self._fb_dtsg: str = ""
-        self._bootstrapped_paths: set[str] = set()
+        self._tokens_bootstrapped: bool = False
         self._user_id_to_username: dict[str, str] = {}
         self._unsave_op_name: str = self._PRIMARY_UNSAVE_OP
 
@@ -336,7 +356,8 @@ class InstagramClient:
         return body
 
     async def _discover_ops_from_html(self, html: str) -> None:
-        if not self._discover_cdn_ops:
+        global _CDN_CACHE_EXPIRES_AT
+        if not self._discover_cdn_ops or self._cdn_ops_ready:
             return
         js_urls = sorted(
             {u.replace("\\/", "/") for u in _CDN_JS_RE.findall(html)}
@@ -346,7 +367,10 @@ class InstagramClient:
 
         sem = asyncio.Semaphore(8)
 
+        fetched_any = False
+
         async def _scan(url: str) -> None:
+            nonlocal fetched_any
             async with sem:
                 try:
                     resp = await self._send_raw(
@@ -359,6 +383,7 @@ class InstagramClient:
                     return
                 if resp.status_code != 200 or not resp.text:
                     return
+                fetched_any = True
                 for name, doc_id in _OP_RE.findall(resp.text):
                     if name in self._ops:
                         self._ops[name] = doc_id
@@ -369,6 +394,14 @@ class InstagramClient:
                             self._providers[name] = pvs
 
         await asyncio.gather(*(_scan(u) for u in js_urls[:25]))
+        if fetched_any:
+            self._cdn_ops_ready = True
+            _CDN_OPS_CACHE.clear()
+            _CDN_OPS_CACHE.update(self._ops)
+            _CDN_PROVIDERS_CACHE.clear()
+            for name, pvs in self._providers.items():
+                _CDN_PROVIDERS_CACHE[name] = list(pvs)
+            _CDN_CACHE_EXPIRES_AT = time.monotonic() + _CDN_OPS_CACHE_TTL_SECONDS
 
     async def _bootstrap_html(self, path: str) -> tuple[str, str | None]:
         """Fetch an Instagram HTML page to extract live lsd/fb_dtsg tokens and optional profile_id."""
@@ -419,8 +452,7 @@ class InstagramClient:
         if m_dtsg:
             self._fb_dtsg = m_dtsg.group(1)
 
-        if path not in self._bootstrapped_paths:
-            self._bootstrapped_paths.add(path)
+        if not self._cdn_ops_ready:
             await self._discover_ops_from_html(html)
 
         m_pid = _PROFILE_ID_RE.search(html)
@@ -429,7 +461,15 @@ class InstagramClient:
     async def _ensure_tokens(self) -> None:
         if self._lsd and self._fb_dtsg:
             return
-        await self._bootstrap_html("/")
+        if not self._tokens_bootstrapped:
+            self._tokens_bootstrapped = True
+            await self._bootstrap_html("/")
+        if not (self._lsd and self._fb_dtsg):
+            raise InstagramSafetyAbort(
+                AbortCode.SESSION_EXPIRED,
+                "Nie udało się odczytać tokenów sesyjnych Instagrama (lsd/fb_dtsg) — sesja może być nieaktywna lub strona wymaga weryfikacji.",
+                retryable_read=False,
+            )
 
     def _with_relay_providers(self, op_name: str, variables: dict[str, Any]) -> dict[str, Any]:
         merged = dict(variables)
@@ -584,17 +624,10 @@ class InstagramClient:
             if isinstance(friendship, dict)
             else bool(user.get("followed_by_viewer", False))
         )
-        timeline = user.get("edge_owner_to_timeline_media")
-        if isinstance(timeline, dict) and timeline.get("count") is not None:
-            media_count = int(timeline["count"])
-        else:
-            media_count = int(user.get("media_count") or 0)
-
         self._user_id_to_username[user_id] = resolved_username
         return ProfileInfo(
             user_id=user_id,
             username=resolved_username,
-            media_count=media_count,
             is_private=bool(user.get("is_private", False)),
             followed_by_viewer=followed_by_viewer,
         )
@@ -608,7 +641,6 @@ class InstagramClient:
     ) -> FeedPage:
         target_username = username or self._user_id_to_username.get(str(user_id))
         if not target_username:
-            # Resolve username via PolarisProfilePageContentQuery if only user_id was supplied.
             prof_body = await self._post_graphql(
                 "PolarisProfilePageContentQuery",
                 {"id": str(user_id), "enable_integrity_filters": True},
@@ -661,7 +693,11 @@ class InstagramClient:
             else None
         )
         if not isinstance(conn, dict):
-            return FeedPage(items=[], next_max_id=None, more_available=False)
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                "Instagram zwrócił niekompletną odpowiedź listy postów (brak obiektu connection) — przerwano, aby uniknąć fałszywego wyniku.",
+                retryable_read=False,
+            )
 
         edges = conn.get("edges")
         items: list[MediaItem] = []
@@ -739,7 +775,11 @@ class InstagramClient:
                 conn = data["xdt_api__v1__clips__user__connection_v2"]
 
         if not isinstance(conn, dict):
-            return FeedPage(items=[], next_max_id=None, more_available=False)
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                "Instagram zwrócił niekompletną odpowiedź listy rolek (brak obiektu connection) — przerwano, aby uniknąć fałszywego wyniku.",
+                retryable_read=False,
+            )
 
         edges = conn.get("edges")
         items: list[MediaItem] = []

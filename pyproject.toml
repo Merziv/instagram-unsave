@@ -9,7 +9,7 @@ description = "Local fullstack application to scan and unsave Instagram posts an
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
-    "uvicorn[standard]>=0.32",
+    "uvicorn>=0.32",
     "pydantic>=2.10",
     "curl_cffi>=0.10",
     "httpx>=0.28",
@@ -19,6 +19,7 @@ dependencies = [
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
+    "pyyaml>=6.0",
 ]
 build = [
     "pyinstaller>=6.15",

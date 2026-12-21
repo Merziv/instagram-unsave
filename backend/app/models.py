@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
-def _utc_now_iso() -> str:
+def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
@@ -182,8 +182,8 @@ class RunReport(BaseModel):
     abort_code: AbortCode | None = None
     abort_reason: str | None = None
     resumable: bool = False
-    created_at: str = Field(default_factory=_utc_now_iso)
-    updated_at: str = Field(default_factory=_utc_now_iso)
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
 
 
@@ -200,7 +200,7 @@ class RunEvent(BaseModel):
     failed_count: int = 0
     cooldown_seconds: float | None = None
     report: RunReport | None = None
-    timestamp: str = Field(default_factory=_utc_now_iso)
+    timestamp: str = Field(default_factory=utc_now_iso)
 
 
 class AppInfo(BaseModel):
