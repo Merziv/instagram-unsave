@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0; defaults to v<APP_VERSION>)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend dependencies (with build extras)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pip install -e ".[dev,build]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: |
+          npm --prefix frontend ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify release tag matches APP_VERSION
+        id: verify_version
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $AppVersionLines = & python -c "from backend.app.version import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Failed to read backend.app.version.APP_VERSION."
+            exit 1
+          }
+          $AppVersion = ([string]($AppVersionLines -join "`n")).Trim()
+          if ([string]::IsNullOrWhiteSpace($AppVersion)) {
+            Write-Host "::error::backend.app.version.APP_VERSION was empty."
+            exit 1
+          }
+
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+            $RawInput = if ($null -ne $env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "" }
+            if (-not [string]::IsNullOrWhiteSpace($RawInput)) {
+              $TargetTag = $RawInput
+            } elseif ($env:GITHUB_REF_TYPE -eq "tag") {
+              $TargetTag = ([string]$env:GITHUB_REF_NAME).Trim()
+            } else {
+              $TargetTag = "v$AppVersion"
+            }
+          } else {
+            if ($env:GITHUB_REF_TYPE -ne "tag") {
+              Write-Host "::error::Expected a git tag ref for release push, got ref_type='$env:GITHUB_REF_TYPE' ref='$env:GITHUB_REF'."
+              exit 1
+            }
+            $TargetTag = ([string]$env:GITHUB_REF_NAME).Trim()
+          }
+
+          if ($TargetTag -cnotmatch '^v\d+\.\d+\.\d+$') {
+            Write-Host "::error::Release tag '$TargetTag' does not match required format 'vMAJOR.MINOR.PATCH' (expected 'v$AppVersion')."
+            exit 1
+          }
+
+          $TagVersion = $TargetTag.Substring(1)
+          if ($TagVersion -cne $AppVersion) {
+            Write-Host "::error::Version mismatch: release tag '$TargetTag' (version '$TagVersion') does not match backend.app.version.APP_VERSION ('$AppVersion'). Update version metadata before tagging to avoid self-update loops."
+            exit 1
+          }
+
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            "tag=$TargetTag`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          Write-Host "Verified release tag '$TargetTag' matches APP_VERSION '$AppVersion'."
+
+      - name: Run backend tests
+        shell: pwsh
+        run: |
+          pytest -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run frontend tests
+        shell: pwsh
+        run: |
+          npm --prefix frontend test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Typecheck and build frontend
+        shell: pwsh
+        run: |
+          npm --prefix frontend run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build single-file executable
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm InstagramUnsave.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath "dist\InstagramUnsave.exe")) {
+            Write-Host "::error::Expected executable was not produced at dist\InstagramUnsave.exe."
+            exit 1
+          }
+
+      - name: Run frozen executable smoke check
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $ExePath = (Resolve-Path -LiteralPath "dist\InstagramUnsave.exe").Path
+          $SmokeOut = [System.IO.Path]::GetTempFileName()
+          $SmokeErr = [System.IO.Path]::GetTempFileName()
+          try {
+            $proc = Start-Process -FilePath $ExePath `
+              -ArgumentList "--smoke-check" `
+              -Wait `
+              -PassThru `
+              -RedirectStandardOutput $SmokeOut `
+              -RedirectStandardError $SmokeErr
+            $OutText = Get-Content -LiteralPath $SmokeOut -Raw -ErrorAction SilentlyContinue
+            $ErrText = Get-Content -LiteralPath $SmokeErr -Raw -ErrorAction SilentlyContinue
+            if ($OutText) { Write-Host $OutText.TrimEnd() }
+            if ($ErrText) { Write-Host $ErrText.TrimEnd() }
+            if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0) {
+              $Code = if ($null -eq $proc.ExitCode) { 1 } else { $proc.ExitCode }
+              Write-Host "::error::dist\InstagramUnsave.exe --smoke-check failed with exit code $Code."
+              exit $Code
+            }
+          } finally {
+            Remove-Item -LiteralPath $SmokeOut, $SmokeErr -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $ExePath = (Resolve-Path -LiteralPath "dist\InstagramUnsave.exe").Path
+          $SumsPath = Join-Path (Split-Path -Parent $ExePath) "SHA256SUMS.txt"
+          $Hash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $SumsContent = "$Hash  InstagramUnsave.exe`n"
+          [System.IO.File]::WriteAllText(
+            $SumsPath,
+            $SumsContent,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+          $VerifyScript = @'
+          import sys
+          from pathlib import Path
+          from backend.app.updater import parse_sha256sums
+
+          sums_path = Path(sys.argv[1])
+          expected = sys.argv[2]
+          text = sums_path.read_text(encoding="utf-8")
+          parsed = parse_sha256sums(text, "InstagramUnsave.exe")
+          if parsed != expected:
+              raise SystemExit(
+                  f"SHA256SUMS.txt verification failed: parsed={parsed!r} expected={expected!r}"
+              )
+          print(f"Verified SHA256SUMS.txt via parse_sha256sums: {parsed}")
+          '@
+          $VerifyScript | python - $SumsPath $Hash
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.verify_version.outputs.tag }}
+          name: ${{ steps.verify_version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/InstagramUnsave.exe
+            dist/SHA256SUMS.txt
