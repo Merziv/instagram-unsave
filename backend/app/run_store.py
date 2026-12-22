@@ -29,6 +29,7 @@ from backend.app.models import (
     parse_utc_iso,
     utc_now_iso,
 )
+from backend.app.rate_limiter import WINDOW_SECONDS
 
 _UNSET = object()
 
@@ -59,6 +60,7 @@ class RunCheckpoint:
     reels_done: bool
     verify_after: bool
     safety_preset: SafetyPresetName
+    viewer_user_id: str | None = None
 
 
 @dataclass
@@ -70,7 +72,6 @@ class SavedIndexStateRow:
     head_gap_cursor: str | None
     tail_cursor: str | None
     tail_complete: bool
-    cursor_expired: bool
     last_batch_at: str | None
     cooldown_until: str | None
     last_error: str | None
@@ -130,7 +131,8 @@ class RunStore:
                     resumable INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    finished_at TEXT
+                    finished_at TEXT,
+                    viewer_user_id TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS seen_media (
@@ -163,7 +165,6 @@ class RunStore:
                     head_gap_cursor TEXT,
                     tail_cursor TEXT,
                     tail_complete INTEGER NOT NULL DEFAULT 0,
-                    cursor_expired INTEGER NOT NULL DEFAULT 0,
                     last_batch_at TEXT,
                     cooldown_until TEXT,
                     last_error TEXT,
@@ -195,6 +196,11 @@ class RunStore:
 
                 CREATE INDEX IF NOT EXISTS idx_saved_index_requests_viewer_time
                     ON saved_index_requests(viewer_user_id, requested_at);
+
+                CREATE TABLE IF NOT EXISTS scan_requests (
+                    requested_at REAL NOT NULL,
+                    is_write INTEGER NOT NULL
+                );
                 """
             )
             state_cols = {
@@ -205,12 +211,18 @@ class RunStore:
                 conn.execute(
                     "ALTER TABLE saved_index_state ADD COLUMN head_gap_cursor TEXT"
                 )
+            run_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            if "viewer_user_id" not in run_cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN viewer_user_id TEXT")
 
     def create_run(
         self,
         target_username: str,
         safety_preset: SafetyPresetName,
         verify_after: bool,
+        viewer_user_id: str | None = None,
     ) -> str:
         run_id = uuid.uuid4().hex
         now = utc_now_iso()
@@ -227,8 +239,9 @@ class RunStore:
                     verify_after,
                     verification_json,
                     created_at,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    updated_at,
+                    viewer_user_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -240,6 +253,7 @@ class RunStore:
                     initial_verification,
                     now,
                     now,
+                    viewer_user_id or None,
                 ),
             )
         return run_id
@@ -431,8 +445,6 @@ class RunStore:
                 """,
                 (RunStatus.RUNNING.value,),
             ).fetchall()
-            if not stale_rows:
-                return 0
             for row in stale_rows:
                 rid = row["run_id"]
                 posts_done = bool(row["posts_done"])
@@ -499,6 +511,10 @@ class RunStore:
                         rid,
                     ),
                 )
+            # Only a resumed scan reads this list, so other runs do not need it.
+            conn.execute(
+                "DELETE FROM seen_media WHERE run_id IN (SELECT run_id FROM runs WHERE resumable = 0)"
+            )
         return len(stale_rows)
 
     def get_checkpoint(self, run_id: str) -> RunCheckpoint:
@@ -517,6 +533,7 @@ class RunStore:
             reels_done=bool(row["reels_done"]),
             verify_after=bool(row["verify_after"]),
             safety_preset=SafetyPresetName(row["safety_preset"]),
+            viewer_user_id=row["viewer_user_id"],
         )
 
     def _build_report(
@@ -542,15 +559,7 @@ class RunStore:
         initial_saved = _count_breakdown([item for item in saved_items if item.initial_saved])
         verification = VerificationReport.model_validate_json(run_row["verification_json"])
 
-        if (
-            verification.status == VerificationStatus.COMPLETED
-            and verification.verified_saved is not None
-        ):
-            current_saved = verification.verified_saved
-        else:
-            current_saved = _count_breakdown(
-                [item for item in saved_items if item.current_saved]
-            )
+        current_saved = _count_breakdown([item for item in saved_items if item.current_saved])
 
         abort_code_raw = run_row["abort_code"]
         return RunReport(
@@ -625,7 +634,6 @@ class RunStore:
             head_gap_cursor=row["head_gap_cursor"],
             tail_cursor=row["tail_cursor"],
             tail_complete=bool(row["tail_complete"]),
-            cursor_expired=bool(row["cursor_expired"]),
             last_batch_at=row["last_batch_at"],
             cooldown_until=row["cooldown_until"],
             last_error=row["last_error"],
@@ -685,7 +693,6 @@ class RunStore:
         head_gap_cursor: str | None | object = _UNSET,
         tail_cursor: str | None | object = _UNSET,
         tail_complete: bool | object = _UNSET,
-        cursor_expired: bool | object = _UNSET,
         last_batch_at: str | None | object = _UNSET,
         cooldown_until: str | None | object = _UNSET,
         last_error: str | None | object = _UNSET,
@@ -712,9 +719,6 @@ class RunStore:
         if tail_complete is not _UNSET:
             assignments.append("tail_complete = ?")
             values.append(1 if tail_complete else 0)
-        if cursor_expired is not _UNSET:
-            assignments.append("cursor_expired = ?")
-            values.append(1 if cursor_expired else 0)
         if last_batch_at is not _UNSET:
             assignments.append("last_batch_at = ?")
             values.append(last_batch_at)
@@ -804,9 +808,8 @@ class RunStore:
         self,
         viewer_user_id: str,
         media_pk: str,
-        *,
-        decrement_total: bool = True,
     ) -> bool:
+        """Drop an unsaved post from the index; True if it was indexed. The total always drops."""
         now = utc_now_iso()
         with self._connect() as conn:
             cur = conn.execute(
@@ -817,21 +820,41 @@ class RunStore:
                 (viewer_user_id, media_pk),
             )
             removed = cur.rowcount > 0
-            if removed and decrement_total:
-                conn.execute(
-                    """
-                    UPDATE saved_index_state
-                    SET total_saved_count = CASE
-                        WHEN total_saved_count IS NOT NULL AND total_saved_count > 0
-                        THEN total_saved_count - 1
-                        ELSE total_saved_count
-                    END,
-                        updated_at = ?
-                    WHERE viewer_user_id = ?
-                    """,
-                    (now, viewer_user_id),
-                )
+            conn.execute(
+                """
+                UPDATE saved_index_state
+                SET total_saved_count = total_saved_count - 1,
+                    updated_at = ?
+                WHERE viewer_user_id = ? AND total_saved_count > 0
+                """,
+                (now, viewer_user_id),
+            )
         return removed
+
+    def record_scan_request(self, requested_at: float, is_write: bool) -> None:
+        """Persist one request time (Unix seconds) and drop times outside the hourly window."""
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO scan_requests (requested_at, is_write) VALUES (?, ?)",
+                (requested_at, int(is_write)),
+            )
+            conn.execute(
+                "DELETE FROM scan_requests WHERE requested_at NOT BETWEEN ? AND ?",
+                (requested_at - WINDOW_SECONDS, requested_at),
+            )
+
+    def get_scan_request_times(self, now: float) -> list[tuple[float, bool]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT requested_at, is_write
+                FROM scan_requests
+                WHERE requested_at BETWEEN ? AND ?
+                ORDER BY requested_at
+                """,
+                (now - WINDOW_SECONDS, now),
+            ).fetchall()
+        return [(row["requested_at"], bool(row["is_write"])) for row in rows]
 
     def record_saved_index_request(
         self,
@@ -971,7 +994,6 @@ class RunStore:
             auto_enabled=state.auto_enabled if state is not None else True,
             running=running,
             tail_complete=state.tail_complete if state is not None else False,
-            cursor_expired=state.cursor_expired if state is not None else False,
             requests_last_24h=requests_24h,
             daily_limit=daily_limit,
             last_batch_at=state.last_batch_at if state is not None else None,

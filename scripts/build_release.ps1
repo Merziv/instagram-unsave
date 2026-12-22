@@ -13,7 +13,7 @@ try {
 
     foreach ($tool in @($PytestExe, $PythonExe, $PyInstallerExe)) {
         if (-not (Test-Path -LiteralPath $tool)) {
-            throw "Required build tool not found: $tool. Run 'uv pip install -e "".[dev,build]""' first."
+            throw "Required build tool not found: $tool. Run 'uv pip install -e "".[dev,build]"" -c constraints.txt' first."
         }
     }
 

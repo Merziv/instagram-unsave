@@ -4,7 +4,6 @@ import type {
   MediaKind,
   RunReport,
   RunStatus,
-  VerificationReport,
 } from "../types";
 
 export interface ResultReportProps {
@@ -61,9 +60,10 @@ function getStatusPresentation(status: RunStatus): {
   }
 }
 
-function getVerificationPresentation(verification: VerificationReport): {
+function getVerificationPresentation({ verification, unsaved_items }: RunReport): {
   label: string;
   className: string;
+  title?: string;
 } {
   if (verification.status === "completed") {
     const discrepancies = verification.discrepancy_urls.length;
@@ -71,6 +71,17 @@ function getVerificationPresentation(verification: VerificationReport): {
       return {
         label: `Wykryto rozbieżności (${discrepancies})`,
         className: "verification-pill verification-pill-discrepancy",
+      };
+    }
+    const verified = unsaved_items.filter(
+      (item) => item.status === "unsaved_verified"
+    ).length;
+    if (verified < unsaved_items.length) {
+      return {
+        label: `Zweryfikowano ${verified} z ${unsaved_items.length}`,
+        className: "verification-pill verification-pill-discrepancy",
+        title:
+          "Pozostałych usuniętych nie ma już na profilu (np. autor je skasował lub ukrył), więc nie da się ich sprawdzić.",
       };
     }
     return {
@@ -110,7 +121,7 @@ export function ResultReport({
   busy = false,
 }: ResultReportProps): JSX.Element {
   const statusInfo = getStatusPresentation(report.status);
-  const verificationInfo = getVerificationPresentation(report.verification);
+  const verificationInfo = getVerificationPresentation(report);
 
   const hasUnsaved = report.unsaved_items.length > 0;
   const hasRemaining = report.remaining_items.length > 0;
@@ -164,7 +175,9 @@ export function ResultReport({
       </div>
 
       <div className="verification-row">
-        <span className={verificationInfo.className}>{verificationInfo.label}</span>
+        <span className={verificationInfo.className} title={verificationInfo.title}>
+          {verificationInfo.label}
+        </span>
         {report.verification.error && (
           <span className="item-error-reason">{report.verification.error}</span>
         )}

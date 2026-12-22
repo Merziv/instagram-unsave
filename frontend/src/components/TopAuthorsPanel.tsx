@@ -42,10 +42,7 @@ export function TopAuthorsPanel({
   const statusNote = summary.cooldown_until
     ? summary.last_error ||
       "Wstrzymano na 24 h ze względów bezpieczeństwa konta."
-    : summary.cursor_expired
-      ? summary.last_error ||
-        "Kursor historii wygasł po stronie Instagrama (nowe zapisane nadal się odświeżają)."
-      : summary.last_error;
+    : summary.last_error;
 
   return (
     <section

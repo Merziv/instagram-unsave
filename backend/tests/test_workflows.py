@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _LICENSE_PATH = _REPO_ROOT / "LICENSE"
 _CI_WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 _RELEASE_WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "release.yml"
+_BUILD_SCRIPT_PATH = _REPO_ROOT / "scripts" / "build_release.ps1"
 
 
 def _load_workflow(path: Path) -> tuple[str, dict[str, Any] | None]:
@@ -157,117 +159,99 @@ def test_release_workflow_triggers_permissions_and_toolchain() -> None:
         assert job["runs-on"] == "windows-latest"
 
 
-def test_release_workflow_version_gate_build_smoke_checksum_and_publish() -> None:
-    text, doc = _load_workflow(_RELEASE_WORKFLOW_PATH)
+def test_release_workflow_gates_builds_and_publishes_in_order() -> None:
+    _, doc = _load_workflow(_RELEASE_WORKFLOW_PATH)
+    if doc is None:
+        pytest.skip("PyYAML is required to inspect workflow steps.")
+    steps = doc["jobs"]["build-and-release"]["steps"]
 
-    # Structural assertions independent of PyYAML
-    assert "backend.app.version" in text
-    assert "APP_VERSION" in text
-    assert "pytest -v" in text
-    assert "npm --prefix frontend test" in text
-    assert "npm --prefix frontend run build" in text
-    assert "pyinstaller --clean --noconfirm InstagramUnsave.spec" in text
-    assert "InstagramUnsave.exe" in text
-    assert "--smoke-check" in text
-    assert "Start-Process" in text
-    assert "SHA256SUMS.txt" in text
-    assert "parse_sha256sums" in text
-    assert "SystemExit" in text
-    assert "softprops/action-gh-release@v2" in text
-    assert "dist/InstagramUnsave.exe" in text
-    assert "dist/SHA256SUMS.txt" in text
+    idx_install, install_step = _find_step(
+        steps, lambda s: 'pip install -e ".[dev,build]"' in str(s.get("run", ""))
+    )
+    # build_release.ps1 takes its tools from .venv
+    assert "python -m venv .venv" in install_step["run"]
 
-    # Ensure GUI-subsystem exe is never invoked bare without Start-Process -Wait
-    assert not re.search(
-        r"^\s*\.?\\?dist\\InstagramUnsave\.exe\s+--smoke-check",
-        text,
-        re.MULTILINE,
-    ), "GUI-subsystem InstagramUnsave.exe must be run via Start-Process -Wait -PassThru."
+    idx_gate, gate_step = _find_step(
+        steps,
+        lambda s: "APP_VERSION" in str(s.get("run", ""))
+        and "backend.app.version" in str(s.get("run", "")),
+    )
+    gate_id = gate_step.get("id")
+    assert gate_id, "Version verification gate step must have an `id` for tag output."
+    gate_run = str(gate_step["run"])
+    assert "${{ inputs.tag }}" not in gate_run, (
+        "Pass workflow_dispatch inputs via env:, never interpolate directly in run:."
+    )
+    assert "INPUT_TAG" in (gate_step.get("env") or {})
+    assert "GITHUB_REF_NAME" in gate_run
+    assert "^v\\d+\\.\\d+\\.\\d+$" in gate_run
+    assert "GITHUB_OUTPUT" in gate_run
 
-    if doc is not None:
-        steps = doc["jobs"]["build-and-release"]["steps"]
+    idx_build, _ = _find_step(
+        steps, lambda s: str(s.get("run", "")).startswith(".\\scripts\\build_release.ps1")
+    )
+    idx_release, release_step = _find_step(
+        steps, lambda s: "gh release create" in str(s.get("run", ""))
+    )
+    assert idx_install < idx_gate < idx_build < idx_release
 
-        idx_gate, gate_step = _find_step(
-            steps,
-            lambda s: "APP_VERSION" in str(s.get("run", ""))
-            and "backend.app.version" in str(s.get("run", "")),
-        )
-        gate_id = gate_step.get("id")
-        assert gate_id, "Version verification gate step must have an `id` for tag output."
-        gate_run = str(gate_step["run"])
-        assert "${{ inputs.tag }}" not in gate_run, (
-            "Pass workflow_dispatch inputs via env:, never interpolate directly in run:."
-        )
-        assert "INPUT_TAG" in (gate_step.get("env") or {})
-        assert "GITHUB_REF_NAME" in gate_run
-        assert "^v\\d+\\.\\d+\\.\\d+$" in gate_run
-        assert "GITHUB_OUTPUT" in gate_run
+    # The job holds a token that can write to the repository: only GitHub's own actions may run.
+    for step in steps:
+        assert str(step.get("uses", "actions/")).startswith("actions/"), step["uses"]
 
-        idx_pytest, _ = _find_step(steps, lambda s: "pytest -v" in str(s.get("run", "")))
-        idx_fe_test, _ = _find_step(
-            steps, lambda s: "npm --prefix frontend test" in str(s.get("run", ""))
-        )
-        idx_fe_build, _ = _find_step(
-            steps, lambda s: "npm --prefix frontend run build" in str(s.get("run", ""))
-        )
-        idx_pyinstaller, _ = _find_step(
-            steps,
-            lambda s: "pyinstaller --clean --noconfirm InstagramUnsave.spec"
-            in str(s.get("run", "")),
-        )
-        idx_smoke, smoke_step = _find_step(
-            steps, lambda s: "--smoke-check" in str(s.get("run", ""))
-        )
-        idx_sums, sums_step = _find_step(
-            steps,
-            lambda s: "SHA256SUMS.txt" in str(s.get("run", ""))
-            and "parse_sha256sums" in str(s.get("run", "")),
-        )
-        idx_release, release_step = _find_step(
-            steps, lambda s: s.get("uses") == "softprops/action-gh-release@v2"
-        )
+    assert release_step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert release_step["env"]["RELEASE_TAG"] == f"${{{{ steps.{gate_id}.outputs.tag }}}}"
+    release_run = str(release_step["run"])
+    assert "gh release create $env:RELEASE_TAG" in release_run
+    assert "dist/InstagramUnsave.exe" in release_run
+    assert "dist/SHA256SUMS.txt" in release_run
+    assert "--target $env:GITHUB_SHA" in release_run
+    assert "--generate-notes" in release_run
 
-        # Strict pipeline ordering: version gate MUST precede tests, builds, and release
-        assert (
-            idx_gate
-            < idx_pytest
-            < idx_fe_test
-            < idx_fe_build
-            < idx_pyinstaller
-            < idx_smoke
-            < idx_sums
-            < idx_release
-        )
 
-        # Verify GUI-subsystem smoke check uses Start-Process -Wait -PassThru + ExitCode
-        smoke_run = str(smoke_step["run"])
-        assert "Start-Process" in smoke_run
-        assert "InstagramUnsave.exe" in smoke_run
-        assert "--smoke-check" in smoke_run
-        assert "-Wait" in smoke_run
-        assert "-PassThru" in smoke_run
-        assert "-RedirectStandardOutput" in smoke_run
-        assert "-RedirectStandardError" in smoke_run
-        assert "ExitCode" in smoke_run
+def test_build_script_tests_before_it_builds_and_checks_the_result() -> None:
+    script = _BUILD_SCRIPT_PATH.read_text(encoding="utf-8")
+    stages = [
+        "& $PytestExe -v",
+        "& npm --prefix frontend test",
+        "& npm --prefix frontend run build",
+        "& $PyInstallerExe --clean --noconfirm $SpecPath",
+        "Start-Process -FilePath $ExePath",
+        "Get-FileHash -LiteralPath $ExePath",
+        "parse_sha256sums(text, 'InstagramUnsave.exe')",
+    ]
+    positions = [script.index(stage) for stage in stages]
+    assert positions == sorted(positions)
 
-        # Verify checksum step raises SystemExit (not assert) and uses parse_sha256sums
-        sums_run = str(sums_step["run"])
-        assert "Get-FileHash" in sums_run
-        assert "ToLowerInvariant()" in sums_run
-        assert "UTF8Encoding($false)" in sums_run
-        assert "parse_sha256sums" in sums_run
-        assert "raise SystemExit" in sums_run
-        assert not re.search(r"\bassert\b", sums_run), (
-            "Checksum validation must raise SystemExit explicitly instead of assert."
-        )
+    # The exe has no console: only Start-Process -Wait -PassThru gives its exit code.
+    smoke = script[script.index("[5/6]") : script.index("[6/6]")]
+    for part in ("--smoke-check", "-Wait", "-PassThru", "ExitCode"):
+        assert part in smoke
 
-        # Verify GitHub Release action publishes verified tag + both release artifacts
-        release_with = release_step["with"]
-        assert release_with["tag_name"] == f"${{{{ steps.{gate_id}.outputs.tag }}}}"
-        assert release_with["generate_release_notes"] is True
-        release_files = str(release_with["files"])
-        assert "dist/InstagramUnsave.exe" in release_files
-        assert "dist/SHA256SUMS.txt" in release_files
+
+def test_workflows_install_pinned_versions_of_every_dependency() -> None:
+    for workflow_path in (_CI_WORKFLOW_PATH, _RELEASE_WORKFLOW_PATH):
+        text, _ = _load_workflow(workflow_path)
+        installs = [line for line in text.splitlines() if "pip install -e" in line]
+        assert installs and all("-c constraints.txt" in line for line in installs)
+
+    def normalized(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    pins = [
+        line
+        for line in (_REPO_ROOT / "constraints.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert all(re.fullmatch(r"[A-Za-z0-9_.-]+==\S+", pin) for pin in pins), pins
+    pinned = {normalized(pin.split("==")[0]) for pin in pins}
+
+    project = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    wanted = [*project["dependencies"]]
+    for extra in project["optional-dependencies"].values():
+        wanted.extend(extra)
+    names = {normalized(re.match(r"[A-Za-z0-9_.-]+", item).group()) for item in wanted}
+    assert names <= pinned, f"Not pinned: {sorted(names - pinned)}"
 
 
 @pytest.mark.skipif(
@@ -355,13 +339,19 @@ def test_release_version_gate_powershell_execution(
     reason="PowerShell runtime execution test requires Windows + PyYAML + PowerShell",
 )
 def test_release_checksum_step_powershell_execution_with_pythonoptimize(tmp_path: Path) -> None:
-    _, doc = _load_workflow(_RELEASE_WORKFLOW_PATH)
-    assert doc is not None
-    steps = doc["jobs"]["build-and-release"]["steps"]
-    _, sums_step = _find_step(
-        steps,
-        lambda s: "SHA256SUMS.txt" in str(s.get("run", ""))
-        and "parse_sha256sums" in str(s.get("run", "")),
+    build_script = _BUILD_SCRIPT_PATH.read_text(encoding="utf-8")
+    checksum_stage = build_script[
+        build_script.index('Write-Host "[6/6]') : build_script.index("$FileInfo = ")
+    ]
+    sums_script = "\n".join(
+        [
+            'Set-StrictMode -Version Latest',
+            '$ErrorActionPreference = "Stop"',
+            f"$PythonExe = '{sys.executable}'",
+            f"$ExePath = '{tmp_path / 'dist' / 'InstagramUnsave.exe'}'",
+            f"$SumsPath = '{tmp_path / 'dist' / 'SHA256SUMS.txt'}'",
+            checksum_stage,
+        ]
     )
 
     dist_dir = tmp_path / "dist"
@@ -372,11 +362,9 @@ def test_release_checksum_step_powershell_execution_with_pythonoptimize(tmp_path
     expected_hash = hashlib.sha256(payload).hexdigest().lower()
 
     script_file = tmp_path / "gen_sums.ps1"
-    script_file.write_text(str(sums_step["run"]), encoding="utf-8")
+    script_file.write_text(sums_script, encoding="utf-8")
 
     env = os.environ.copy()
-    venv_bin = str(Path(sys.executable).resolve().parent)
-    env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
     env["PYTHONPATH"] = str(_REPO_ROOT)
     env["PYTHONOPTIMIZE"] = "2"
 
@@ -399,9 +387,9 @@ def test_release_checksum_step_powershell_execution_with_pythonoptimize(tmp_path
     assert not sums_bytes.startswith(b"\xef\xbb\xbf"), "SHA256SUMS.txt must not have UTF-8 BOM"
     assert sums_bytes.decode("utf-8") == f"{expected_hash}  InstagramUnsave.exe\n"
 
-    # Tamper with expected hash argument in the step script to confirm SystemExit fires under PYTHONOPTIMIZE=2
-    tampered_script = str(sums_step["run"]).replace("$SumsPath $Hash", "$SumsPath '0000'")
-    assert tampered_script != str(sums_step["run"])
+    # Tamper with the expected hash argument: the check must fail under PYTHONOPTIMIZE=2 too
+    tampered_script = sums_script.replace("$SumsPath $Hash", "$SumsPath '0000'")
+    assert tampered_script != sums_script
     tampered_file = tmp_path / "gen_sums_tampered.ps1"
     tampered_file.write_text(tampered_script, encoding="utf-8")
     tampered_result = subprocess.run(
@@ -442,6 +430,7 @@ def test_all_workflow_powershell_steps_parse_without_syntax_errors(
             scripts.append((step_label, ps_file))
 
     assert scripts, f"Expected at least one PowerShell run step in {workflow_path}"
+    scripts.append(("build_release.ps1", _BUILD_SCRIPT_PATH))
 
     parser_script = tmp_path / "check_ast.ps1"
     parser_script.write_text(

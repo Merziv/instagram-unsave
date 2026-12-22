@@ -82,7 +82,6 @@ export interface SavedIndexSummary {
   auto_enabled: boolean;
   running: boolean;
   tail_complete: boolean;
-  cursor_expired: boolean;
   requests_last_24h: number;
   daily_limit: number;
   last_batch_at: string | null;

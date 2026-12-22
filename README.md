@@ -5,7 +5,7 @@ Local-only Windows desktop and fullstack application (FastAPI + React/TypeScript
 ## Security & Privacy Guarantees
 
 - **Localhost only + CSRF protection:** The desktop launcher binds to `127.0.0.1` on a free ephemeral port; development mode binds to `127.0.0.1:8000` with CORS restricted to `http://127.0.0.1:5173` and `http://localhost:5173`. Local `/api/*` requests reject non-loopback `Host` headers, and `POST /api/*` requests reject cross-site (`Sec-Fetch-Site: cross-site`) and foreign `Origin` headers.
-- **Zero cookie persistence:** Cookies (`sessionid`, `csrftoken`, `ds_user_id`) are read from a temporary snapshot of Firefox's `cookies.sqlite` (+ `-wal`/`-shm` while Firefox stays open), held strictly in memory for the duration of a request/run, masked in object representations, and never written to SQLite, logs, or API responses.
+- **Zero cookie persistence:** Cookies (`sessionid`, `csrftoken`, `ds_user_id`) are read from a temporary snapshot of Firefox's `cookies.sqlite` (+ `-wal`/`-shm` while Firefox stays open), held strictly in memory for the duration of a request/run, masked in object representations, and never written to SQLite, logs, or API responses. The one exception is the numeric account ID (the value of `ds_user_id`, not a secret): it is kept in local SQLite so that runs and the saved index stay tied to their account, and is returned by the local API.
 
 ## Windows Standalone App (`InstagramUnsave.exe`)
 
@@ -18,7 +18,7 @@ To run the app on Windows without installing Python or Node.js:
    - Opens a centered `980×680` dark desktop window (DPI-normalized to the screen work area, with the bundled app icon) using Microsoft Edge, Google Chrome, or Brave in `--app` mode, falling back to your default browser.
    - Automatically verifies your default Firefox Instagram session at startup, displays live session status and your total saved-posts count in the top bar, and gradually builds an automatic local **Top autorzy w zapisanych** index in SQLite.
    - Stores run history and resumable checkpoints in `%LOCALAPPDATA%\InstagramUnsave\runs.db` (outside the executable folder, so updates preserve history; runs interrupted by a crash or forced close are automatically recovered as resumable on next launch).
-   - Automatically stops the background server when you close the app window.
+   - Automatically stops the background server when you close the app window. If the app opened as a tab in your default browser, this can take about a minute after you close the tab.
 
 Run a headless self-test of the packaged binary at any time:
 
@@ -44,12 +44,12 @@ Run a headless self-test of the packaged binary at any time:
 
 ## Building the Windows `.exe` Locally
 
-Install the `dev` and `build` extras (includes `pyinstaller>=6.15`) alongside frontend dependencies, then run the release build script:
+Install the `dev` and `build` extras (includes `pyinstaller>=6.15`) alongside frontend dependencies, then run the release build script. `constraints.txt` holds the exact versions CI and releases use; its first lines show the command that rebuilds it (add `--upgrade` for newer versions):
 
 ```powershell
 uv venv
-uv pip install -e ".[dev,build]"
-npm --prefix frontend install
+uv pip install -e ".[dev,build]" -c constraints.txt
+npm --prefix frontend ci
 .\scripts\build_release.ps1
 ```
 
@@ -73,7 +73,7 @@ The build outputs `dist\InstagramUnsave.exe` and `dist\SHA256SUMS.txt`.
    - `backend/app/version.py` (`APP_VERSION`)
    - `frontend/package.json` (`version`)
 2. Run `.\scripts\build_release.ps1` locally to confirm all tests pass and the frozen `.exe` passes `--smoke-check`.
-3. Commit the version bump, then tag and push to publish a GitHub Release:
+3. Commit the version bump, then tag and push. The release workflow runs the same `scripts\build_release.ps1` and publishes both files with `gh release create`; it stops if a release with that tag already exists:
 
 ```bash
 git tag vX.Y.Z && git push origin vX.Y.Z
@@ -93,17 +93,17 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 ```powershell
 uv venv
-uv pip install -e ".[dev]"
+uv pip install -e ".[dev]" -c constraints.txt
 npm --prefix frontend install
 ```
 
-*(Alternatively, without `uv`: `python -m venv .venv; .venv\Scripts\pip install -e ".[dev]"`.)*
+*(Alternatively, without `uv`: `python -m venv .venv; .venv\Scripts\pip install -e ".[dev]" -c constraints.txt`.)*
 
 ### macOS / Linux
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e ".[dev]"
+.venv/bin/pip install -e ".[dev]" -c constraints.txt
 npm --prefix frontend install
 ```
 
@@ -166,15 +166,17 @@ To protect your Instagram account when scanning large profiles:
 | **Bezpieczny (>1k)** (`conservative`, default) | 2.5–5.5 s | 3.5–7.0 s | 25–45 s / 15 pages, 15–30 s / 10 writes | 120 req/h, 40 writes/h |
 | **Zrównoważony** (`balanced`) | 1.5–3.2 s | 2.5–5.0 s | 15–25 s / 25 pages, 10–20 s / 15 writes | 180 req/h, 60 writes/h |
 
+- **Shared hourly caps:** The caps count all scans together, not each scan separately, and survive an app restart. A scan started right after another one may therefore pause until earlier requests are an hour old.
 - **Circuit-breaker aborts:** Any `checkpoint_required`, `challenge_required`, `login_required`, `sentry_block`, `feedback_required`, HTML login wall, incomplete GraphQL feed response, or missing `has_viewer_saved` schema drift immediately halts the run without unsafe retries and displays the exact **Powód przerwania**.
-- **Resumable checkpoints:** Pagination cursors and seen media PKs are stored in local SQLite (`%LOCALAPPDATA%\InstagramUnsave\runs.db` in the packaged `.exe`, `data/runs.db` in source mode) so interrupted runs can be resumed via **Wznów od punktu zatrzymania** (blocked for safety-aborted runs).
-- **Single active run:** Only one scan can run at a time; concurrent start attempts return HTTP `409 Conflict`.
+- **Network errors:** A read request that times out or gets HTTP 429 or 5xx is repeated up to 2 times after a growing wait, within the same hourly caps. An unsave request is never repeated on its own: the run stops and can be resumed.
+- **Resumable checkpoints:** Pagination cursors and seen media PKs are stored in local SQLite (`%LOCALAPPDATA%\InstagramUnsave\runs.db` in the packaged `.exe`, `data/runs.db` in source mode) so interrupted runs can be resumed via **Wznów od punktu zatrzymania** (blocked for safety-aborted runs). A run can be resumed or re-verified only with the Instagram account that started it; another account gets HTTP `409 Conflict`.
+- **Single active run:** Only one scan can run at a time; concurrent start attempts return HTTP `409 Conflict`. A second copy of the desktop app shows a message and exits.
 - **Read-only post-run verification:** Controlled by **Weryfikuj wynik (read-only)** (enabled by default); re-scans posts and reels without write requests to confirm exact before/after counts and detect silent unsave failures, or run later via **Zweryfikuj ponownie (read-only)**.
 
 ## Saved Counter & Automatic Local Index (Top Authors)
 
 - **Total saved counter:** During session verification, the app runs a single read-only GraphQL query (`PolarisProfileSavedTabContentQuery`) to display the total item count from **Wszystkie posty** next to the session pill in the top bar (best-effort on transient/schema errors; hard session/checkpoint signals still fail verification and pause background indexing).
-- **Automatic non-invasive local index:** Controlled by the **Auto-indeks** toggle in **Top autorzy w zapisanych** (stored per account in local SQLite, never storing cookies). Clicking any author chip fills **Konto docelowe** immediately; unsaving posts removes them from the local index right away.
+- **Automatic non-invasive local index:** Controlled by the **Auto-indeks** toggle in **Top autorzy w zapisanych** (stored per account in local SQLite, never storing cookies). Clicking any author chip fills **Konto docelowe** immediately; unsaving posts in this app removes them from the local index right away. Posts you unsave elsewhere stay in the index.
 - **Hard background safety limits (enforced server-side):**
   - `50` items/page, max `6` requests per batch (~300 items) with `4.0–7.5 s` random jitter between pages.
   - Hard rolling cap of `30` requests per 24 hours (~1,500 items/day) and a `25 min` minimum gap between batches (waived only for the initial empty index).

@@ -1,6 +1,6 @@
 import asyncio
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -15,6 +15,7 @@ from backend.app.models import (
     RunPhase,
     RunStatus,
     SafetyPresetName,
+    SavedItemRecord,
     SessionCookies,
     VerificationStatus,
 )
@@ -391,7 +392,7 @@ async def test_deduplicates_shared_reel_and_flags_silent_unsave_failure_during_v
     assert report.verification.discrepancy_urls == [shared_reel.url]
 
 
-async def test_repeated_pagination_cursor_terminates_without_infinite_loop(tmp_path: Path):
+async def test_repeated_pagination_cursor_aborts_without_infinite_loop(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     client = FakeInstagramClient(
         profile=ProfileInfo("555", "loopy", False, True),
@@ -413,10 +414,11 @@ async def test_repeated_pagination_cursor_terminates_without_infinite_loop(tmp_p
     run_id = service.start_run("loopy", _session(), SafetyPresetName.CONSERVATIVE, verify_after=False)
     report = await service.wait_for_run(run_id)
 
-    assert report.status == RunStatus.SUCCESS
+    assert report.status == RunStatus.FAILED
+    assert report.abort_code == AbortCode.NETWORK_ERROR
+    assert report.resumable is True
     assert report.scanned_posts == 2
     assert client.posts_fetch_calls == [None, "same_cursor"]
-    assert report.verification.status == VerificationStatus.SKIPPED_DISABLED
 
 
 async def test_private_unfollowed_profile_aborts_cleanly(tmp_path: Path):
@@ -807,3 +809,348 @@ async def test_verification_emits_per_page_sse_progress_and_strips_viewer_user_i
     # Initial banner + 3 page progress events (2 post pages + 1 reel page).
     assert len(verification_messages) >= 4
     assert any("sprawdzono 2 postów i 1 rolek" in msg for msg in verification_messages)
+
+
+async def test_crash_during_verification_cooldown_keeps_blocked_run_non_resumable(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "runs.db"
+    store = RunStore(db)
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("1", True)]},
+        reel_pages={None: []},
+        unsave_errors={
+            "1": [InstagramSafetyAbort(AbortCode.CHECKPOINT_REQUIRED, "checkpoint_required")]
+        },
+    )
+    resumable_after_crash: list[bool] = []
+    in_backoff = False
+
+    async def crash_probe_sleep(_seconds: float) -> None:
+        if in_backoff and not resumable_after_crash:
+            # What a restarted app would decide if this process died right now.
+            RunStore(db).recover_interrupted_runs()
+            report = store.get_report(run_id)
+            assert report is not None
+            resumable_after_crash.append(report.resumable)
+
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=lambda _p: RateGovernor(
+            _zero_delay_config(), clock=lambda: 1000.0, sleep_fn=crash_probe_sleep
+        ),
+    )
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE)
+    aborted = await service.wait_for_run(run_id)
+    assert aborted.resumable is False
+
+    async def rate_limited_once(
+        user_id: str, max_id: str | None = None, count: int = 33
+    ) -> FeedPage:
+        nonlocal in_backoff
+        if not in_backoff:
+            in_backoff = True
+            raise InstagramSafetyAbort(AbortCode.RATE_LIMITED, "HTTP 429", retryable_read=True)
+        return FeedPage(items=[], next_max_id=None, more_available=False)
+
+    client.fetch_posts_page = rate_limited_once  # type: ignore[method-assign]
+    service.start_verify_only(run_id, _session())
+    await service.wait_for_run(run_id)
+
+    assert resumable_after_crash == [False]
+
+
+@pytest.mark.parametrize("broken_next", ["same", None], ids=["repeated", "missing"])
+async def test_verification_with_broken_next_cursor_does_not_complete(
+    tmp_path: Path, broken_next: str | None
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("1", True)], "same": []},
+        reel_pages={None: []},
+    )
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+    )
+    run_id = service.start_run(
+        "creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=False
+    )
+    await service.wait_for_run(run_id)
+
+    client.post_next = {None: ("same", True), "same": (broken_next, True)}
+    service.start_verify_only(run_id, _session())
+    report = await service.wait_for_run(run_id)
+
+    assert report.verification.status == VerificationStatus.FAILED
+    assert [i.status for i in report.unsaved_items] == [ItemStatus.UNSAVED_UNVERIFIED]
+
+
+async def test_verification_leaves_items_it_did_not_see_unchanged(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("green", True), _post("red", True)]},
+        reel_pages={None: []},
+        unsave_errors={"red": [InstagramSafetyAbort(AbortCode.NETWORK_ERROR, "timeout")]},
+    )
+    notified: list[str] = []
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+        on_item_unsaved=lambda _viewer, pk: notified.append(pk),
+    )
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE)
+    await service.wait_for_run(run_id)
+
+    client.post_pages = {None: []}
+    service.start_verify_only(run_id, _session())
+    report = await service.wait_for_run(run_id)
+
+    assert [(i.media_pk, i.status) for i in report.unsaved_items] == [
+        ("green", ItemStatus.UNSAVED_UNVERIFIED)
+    ]
+    assert [(i.media_pk, i.status) for i in report.remaining_items] == [
+        ("red", ItemStatus.UNSAVE_FAILED)
+    ]
+    assert report.current_saved == CountBreakdown(total=1, posts=1, reels=0)
+    assert report.status == RunStatus.PARTIAL_SUCCESS
+    assert notified == ["green"]
+
+
+async def test_retry_pause_after_a_network_error_names_the_real_reason(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: []},
+        reel_pages={None: []},
+    )
+    errors = [InstagramSafetyAbort(AbortCode.NETWORK_ERROR, "Brak sieci.", retryable_read=True)]
+    original_fetch_posts = client.fetch_posts_page
+
+    async def flaky_fetch_posts(
+        user_id: str, max_id: str | None = None, count: int = 33
+    ) -> FeedPage:
+        if errors:
+            raise errors.pop()
+        return await original_fetch_posts(user_id, max_id=max_id, count=count)
+
+    client.fetch_posts_page = flaky_fetch_posts  # type: ignore[method-assign]
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+    )
+    run_id = service.start_run(
+        "creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=False
+    )
+    pauses = [
+        ev.message async for ev in service.subscribe(run_id) if ev.event_type == "cooldown"
+    ]
+
+    report = store.get_report(run_id)
+    assert report is not None
+    assert report.status == RunStatus.SUCCESS
+    assert [m.startswith("Brak sieci.") for m in pauses] == [True]
+
+
+@pytest.mark.parametrize("stop_during_wait", [False, True], ids=["counted", "stopped"])
+async def test_extra_client_request_waits_for_the_limiter(
+    tmp_path: Path, stop_during_wait: bool
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+
+    class FallbackClient(FakeInstagramClient):
+        async def unsave_media(self, media_pk: str) -> None:
+            if stop_during_wait:
+                service.request_stop(run_id)
+            await self.before_extra_request(True)  # type: ignore[attr-defined]
+            await super().unsave_media(media_pk)
+
+    client = FallbackClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("1", True)]},
+        reel_pages={None: []},
+    )
+    writes: list[bool] = []
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=lambda _p: RateGovernor(
+            _zero_delay_config(),
+            clock=lambda: 1000.0,
+            sleep_fn=no_sleep,
+            on_request=lambda _at, is_write: writes.append(is_write) if is_write else None,
+        ),
+    )
+    run_id = service.start_run(
+        "creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=False
+    )
+    report = await service.wait_for_run(run_id)
+
+    if stop_during_wait:
+        assert report.abort_code == AbortCode.USER_CANCELLED
+        assert report.remaining_items[0].status == ItemStatus.DETECTED_NOT_ATTEMPTED
+        assert client.unsave_calls == []
+    else:
+        assert report.status == RunStatus.SUCCESS
+        assert writes == [True, True]
+
+
+@pytest.mark.parametrize(
+    ("code", "still_resumable"),
+    [(AbortCode.CHECKPOINT_REQUIRED, False), (AbortCode.NETWORK_ERROR, True)],
+)
+async def test_verify_only_alarm_takes_away_resume(
+    tmp_path: Path, code: AbortCode, still_resumable: bool
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("1", True)]},
+        reel_pages={None: []},
+        unsave_errors={"1": [InstagramSafetyAbort(AbortCode.NETWORK_ERROR, "timeout")]},
+    )
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+    )
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE)
+    assert (await service.wait_for_run(run_id)).resumable is True
+
+    async def failing_fetch(
+        user_id: str, max_id: str | None = None, count: int = 33
+    ) -> FeedPage:
+        raise InstagramSafetyAbort(code, "stop")
+
+    client.fetch_posts_page = failing_fetch  # type: ignore[method-assign]
+    service.start_verify_only(run_id, _session())
+    report = await service.wait_for_run(run_id)
+
+    assert report.resumable is still_resumable
+
+
+async def test_live_error_counter_skips_items_that_are_only_waiting(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("ok", True), _post("bad", True)]},
+        reel_pages={None: []},
+        unsave_errors={"bad": [InstagramSafetyAbort(AbortCode.NETWORK_ERROR, "timeout")]},
+    )
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=lambda _p: RateGovernor(
+            replace(_zero_delay_config(), writes_per_cooldown=1),
+            clock=lambda: 1000.0,
+            sleep_fn=no_sleep,
+        ),
+    )
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE)
+    events = [ev async for ev in service.subscribe(run_id)]
+
+    # "bad" waits through the pause after the first write; only its real failure is an error.
+    assert [ev.failed_count for ev in events if ev.event_type == "cooldown"] == [0]
+    assert [ev.failed_count for ev in events if ev.event_type == "item"] == [0, 1]
+
+
+async def test_resumed_run_does_not_count_waiting_items_as_errors(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    run_id = store.create_run("creator", SafetyPresetName.CONSERVATIVE, verify_after=False)
+    for pk, status in (
+        ("waiting", ItemStatus.DETECTED_NOT_ATTEMPTED),
+        ("failed", ItemStatus.UNSAVE_FAILED),
+    ):
+        item = _post(pk, True)
+        store.upsert_saved_item(
+            run_id,
+            SavedItemRecord(
+                media_pk=pk,
+                code=item.code,
+                kind=item.kind,
+                url=item.url,
+                initial_saved=True,
+                current_saved=True,
+                status=status,
+            ),
+        )
+    store.finalize_run(
+        run_id, RunStatus.FAILED, RunPhase.ABORTED, AbortCode.NETWORK_ERROR, "x", resumable=True
+    )
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: []},
+        reel_pages={None: []},
+    )
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+    )
+
+    service.resume_run(run_id, _session())
+    first = await anext(service.subscribe(run_id))
+    await service.wait_for_run(run_id)
+
+    assert (first.detected_saved, first.failed_count) == (2, 1)
+
+
+async def test_page_opened_during_a_pause_gets_the_pause_with_the_time_left(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [], "p2": []},
+        reel_pages={None: []},
+    )
+    client.post_next = {None: ("p2", True)}
+    pause_started, pause_over = asyncio.Event(), asyncio.Event()
+
+    async def sleep(seconds: float) -> None:
+        if seconds == 100.0:
+            pause_started.set()
+            await pause_over.wait()
+
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=lambda _p: RateGovernor(
+            replace(
+                _zero_delay_config(), pages_per_cooldown=2, page_cooldown_range=(100.0, 100.0)
+            ),
+            clock=lambda: 1000.0,
+            sleep_fn=sleep,
+        ),
+    )
+    run_id = service.start_run(
+        "creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=False
+    )
+    await pause_started.wait()
+    await asyncio.sleep(0.05)
+
+    stream = service.subscribe(run_id)
+    first = await asyncio.wait_for(anext(stream), timeout=2.0)
+    pause_over.set()
+    rest = [ev async for ev in stream]
+
+    assert first.event_type == "cooldown"
+    assert first.phase == RunPhase.COOLDOWN
+    assert first.cooldown_seconds is not None
+    assert 90.0 < first.cooldown_seconds < 100.0
+    assert rest[-1].event_type == "done"

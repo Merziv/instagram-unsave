@@ -126,11 +126,6 @@ class _StubUpdater:
         return target
 
 
-# ---------------------------------------------------------------------------
-# 1. PowerShell atomic swap & rollback integration tests (real PowerShell)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell self-updater test")
 def test_swap_script_atomically_replaces_exe_after_pid_exits(tmp_path: Path) -> None:
     app_dir = tmp_path / "app"
@@ -291,7 +286,6 @@ def test_build_windows_swap_script_quoting_relaunch_and_validation(tmp_path: Pat
     assert "Get-Process -Id $_ -ErrorAction SilentlyContinue" in with_relaunch
     assert "-LiteralPath" in with_relaunch
 
-    # Verify PyInstaller --onefile environment reset appears right before relaunch
     relaunch_idx = with_relaunch.index("Start-Process -FilePath $CurrentExe")
     for var_name in (
         "_PYI_APPLICATION_HOME_DIR",
@@ -307,7 +301,6 @@ def test_build_windows_swap_script_quoting_relaunch_and_validation(tmp_path: Pat
     assert reset_stmt in with_relaunch
     assert with_relaunch.index(reset_stmt) < relaunch_idx
 
-    # Verify retry loops exist for staged exe move (5x) and backup removal (10x)
     assert "for ($Attempt = 1; $Attempt -le 5; $Attempt++)" in with_relaunch
     assert "for ($CleanupAttempt = 1; $CleanupAttempt -le 10; $CleanupAttempt++)" in with_relaunch
 
@@ -390,11 +383,6 @@ def test_stage_windows_self_update_default_popen_detached_flags_and_sanitized_en
         assert kwargs["start_new_session"] is True
 
 
-# ---------------------------------------------------------------------------
-# 2. REST API endpoint tests: GET /api/update/check & POST /api/update/apply
-# ---------------------------------------------------------------------------
-
-
 def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -409,7 +397,7 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
         f"https://github.com/Merziv/instagram-unsave/releases/download/v0.2.0/{CHECKSUM_ASSET_NAME}"
     )
 
-    # --- Case 1: Non-frozen dev mode -> manual_required, NEVER touches python.exe or stager ---
+    # Dev mode must never touch python.exe.
     dev_check = UpdateCheckResult(
         status=UpdateStatus.UPDATE_AVAILABLE,
         current_version="0.1.0",
@@ -441,7 +429,6 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
     )
 
     with TestClient(dev_app) as client:
-        # GET /api/update/check is read-only and returns UpdateCheckResult payload
         check_resp = client.get("/api/update/check")
         assert check_resp.status_code == 200
         assert check_resp.json()["status"] == "update_available"
@@ -449,7 +436,6 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
         assert dev_updater.download_calls == []
         assert dev_stager_calls == []
 
-        # POST /api/update/apply in dev mode returns manual_required
         apply_resp = client.post("/api/update/apply")
         assert apply_resp.status_code == 200
         body = apply_resp.json()
@@ -462,7 +448,6 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
         assert dev_shutdowns == []
         assert "SECRET_SESSION" not in apply_resp.text
 
-    # --- Case 2: Frozen + active scan -> 409; Frozen + idle -> download + stage + shutdown ---
     gate = threading.Event()
     fake_exe = tmp_path / "portable" / RELEASE_ASSET_NAME
     fake_exe.parent.mkdir(parents=True)
@@ -535,12 +520,10 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
     )
 
     with TestClient(frozen_app) as client:
-        # Start an active scan
         run_resp = client.post("/api/runs", json={"target_username": "creator"})
         assert run_resp.status_code == 201
         run_id = run_resp.json()["run_id"]
 
-        # Apply must fail with 409 Conflict while scan is active
         conflict_resp = client.post("/api/update/apply")
         assert conflict_resp.status_code == 409
         assert conflict_resp.json()["detail"] == (
@@ -549,7 +532,6 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
         assert stager_calls == []
         assert shutdowns == []
 
-        # Stop active scan cleanly
         assert client.post(f"/api/runs/{run_id}/stop").status_code == 200
         gate.set()
         deadline = time.monotonic() + 2.0
@@ -557,7 +539,6 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
             time.sleep(0.01)
         assert frozen_app.state.service.has_active_run() is False
 
-        # Now apply succeeds: downloads verified exe, stages update, triggers shutdown
         ok_resp = client.post("/api/update/apply")
         assert ok_resp.status_code == 200
         ok_body = ok_resp.json()
@@ -576,7 +557,6 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
         assert shutdowns == [True]
         assert frozen_app.state.update_staged is True
 
-        # Subsequent /api/update/apply calls must return 409 once update is staged
         second_resp = client.post("/api/update/apply")
         assert second_resp.status_code == 409
         assert len(stager_calls) == 1

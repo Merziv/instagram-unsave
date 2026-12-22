@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -405,7 +406,6 @@ def test_resume_verify_only_and_cors_restrictions(tmp_path: Path) -> None:
     )
 
     with TestClient(app) as client:
-        # Allowed CORS origins
         ok_cors = client.get(
             "/api/session/profiles",
             headers={"Origin": "http://localhost:5173"},
@@ -444,7 +444,6 @@ def test_resume_verify_only_and_cors_restrictions(tmp_path: Path) -> None:
         assert events2[-1]["report"]["status"] == "success"
         assert events2[-1]["report"]["verification"]["status"] == "skipped_disabled"
 
-        # Now run read-only verification pass via POST /api/runs/{run_id}/verify
         verified = client.post(f"/api/runs/{run_id}/verify", json={})
         assert verified.status_code == 200
         with client.stream("GET", f"/api/runs/{run_id}/events") as s3:
@@ -677,7 +676,6 @@ def test_saved_index_endpoints_settings_tick_and_csrf_protection(tmp_path: Path)
     )
 
     with TestClient(app) as client:
-        # Cross-site POSTs must be blocked with 403.
         assert (
             client.post(
                 "/api/saved-index/tick",
@@ -701,7 +699,6 @@ def test_saved_index_endpoints_settings_tick_and_csrf_protection(tmp_path: Path)
         assert tick_resp.status_code == 200
         assert tick_resp.json()["started"] is True
 
-        # Wait briefly via GET until background task settles.
         summary = None
         for _ in range(30):
             r = client.get("/api/saved-index", params={"viewer_user_id": "99"})
@@ -715,7 +712,6 @@ def test_saved_index_endpoints_settings_tick_and_csrf_protection(tmp_path: Path)
             {"username": "top_creator", "total": 2, "posts": 1, "reels": 1}
         ]
 
-        # Disabling auto_enabled persists and blocks next tick.
         settings_resp = client.post(
             "/api/saved-index/settings",
             json={"viewer_user_id": "99", "auto_enabled": False},
@@ -866,3 +862,147 @@ def test_create_run_returns_409_while_update_is_staged(tmp_path: Path) -> None:
         )
         assert resp.status_code == 409
         assert "aktualizacji" in resp.json()["detail"].lower()
+
+
+@pytest.mark.parametrize("failing_call", [1, 2], ids=["during_scan", "during_verification"])
+def test_account_alarm_in_run_pauses_background_index(tmp_path: Path, failing_call: int) -> None:
+    class AlarmClient(FakeStatefulClient):
+        calls = 0
+
+        async def fetch_posts_page(
+            self, user_id: str, max_id: str | None = None, count: int = 33
+        ) -> FeedPage:
+            self.calls += 1
+            if self.calls == failing_call:
+                raise InstagramSafetyAbort(AbortCode.CHECKPOINT_REQUIRED, "checkpoint_required")
+            return await super().fetch_posts_page(user_id, max_id, count)
+
+    app = create_app(
+        db_path=tmp_path / "runs.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: AlarmClient({"pk_post_1": False, "pk_reel_1": False}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app) as client:
+        run_id = client.post("/api/runs", json={"target_username": "creator"}).json()["run_id"]
+        done = _parse_sse_events(client.get(f"/api/runs/{run_id}/events").text)[-1]
+        assert done["report"]["abort_code"] == "CHECKPOINT_REQUIRED"
+
+        tick = client.post("/api/saved-index/tick", json={}).json()
+        assert tick["started"] is False
+        assert tick["reason"] == "cooldown_active"
+
+
+@pytest.mark.parametrize("action", ["resume", "verify"])
+def test_resume_and_verify_reject_a_different_instagram_account(
+    tmp_path: Path, action: str
+) -> None:
+    def _session_per_container(profile: str | None, container: str | None) -> SessionCookies:
+        session = _secret_session(profile, container)
+        if container == "Other":
+            session.cookies["ds_user_id"] = "77"
+        return session
+
+    saved_state = {"pk_post_1": True, "pk_reel_1": False}
+    fake = FakeStatefulClient(saved_state, fail_unsave_once_pk="pk_post_1")
+    app = create_app(
+        db_path=tmp_path / "runs.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_session_per_container,
+        client_factory=lambda _s: fake,
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app) as client:
+        run_id = client.post("/api/runs", json={"target_username": "creator"}).json()["run_id"]
+        client.get(f"/api/runs/{run_id}/events")
+        before = client.get(f"/api/runs/{run_id}").json()
+        assert before["resumable"] is True
+
+        rejected = client.post(f"/api/runs/{run_id}/{action}", json={"container": "Other"})
+        assert rejected.status_code == 409
+        assert "konta" in rejected.json()["detail"]
+        assert client.get(f"/api/runs/{run_id}").json() == before
+
+        accepted = client.post(f"/api/runs/{run_id}/{action}", json={})
+        assert accepted.status_code == 200
+        client.get(f"/api/runs/{run_id}/events")
+
+
+@pytest.mark.parametrize(
+    ("code", "index_paused"),
+    [
+        (AbortCode.CHECKPOINT_REQUIRED, True),
+        (AbortCode.RATE_LIMITED, True),
+        (AbortCode.SESSION_EXPIRED, False),  # signing in again fixes it, so no 24 h pause
+        (AbortCode.NETWORK_ERROR, False),
+    ],
+)
+def test_account_alarm_in_session_check_pauses_background_index(
+    tmp_path: Path, code: AbortCode, index_paused: bool
+) -> None:
+    app = create_app(
+        db_path=tmp_path / "runs.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: FakeStatefulClient(
+            {}, verify_error=InstagramSafetyAbort(code, "alarm")
+        ),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app) as client:
+        assert client.post("/api/session/verify", json={}).json()["valid"] is False
+
+        tick = client.post("/api/saved-index/tick", json={}).json()
+        assert tick["reason"] == ("cooldown_active" if index_paused else None)
+
+
+@pytest.mark.parametrize("owner_known", [True, False])
+def test_session_check_during_a_scan_sends_nothing_to_instagram(
+    tmp_path: Path, owner_known: bool
+) -> None:
+    gate = threading.Event()
+    checks: list[str] = []
+
+    class CountingClient(FakeBlockingClient):
+        async def verify_session(self) -> tuple[str, str]:
+            checks.append("sent")
+            return await super().verify_session()
+
+        async def fetch_saved_total_count(self) -> int | None:
+            return 123
+
+    def _session_per_container(profile: str | None, container: str | None) -> SessionCookies:
+        session = _secret_session(profile, container)
+        if container == "Other":
+            session.cookies["ds_user_id"] = "77"
+        return session
+
+    app = create_app(
+        db_path=tmp_path / "runs.db",
+        profile_lister=lambda: [],
+        cookie_extractor=_session_per_container,
+        client_factory=lambda _session: CountingClient(gate),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app) as client:
+        before = client.post("/api/session/verify", json={}).json()
+        assert before["saved_total_count"] == 123
+        assert client.post("/api/runs", json={"target_username": "creator"}).status_code == 201
+
+        if not owner_known:  # a resumed run of a version that did not store it
+            with sqlite3.connect(tmp_path / "runs.db") as conn:
+                conn.execute("UPDATE runs SET viewer_user_id = NULL")
+        same_account = client.post("/api/session/verify", json={}).json()
+        other_account = client.post("/api/session/verify", json={"container": "Other"}).json()
+        gate.set()
+
+    assert checks == ["sent"]
+    assert same_account == before
+    if owner_known:
+        assert other_account["valid"] is False
+        assert "skanowanie" in other_account["error"].lower()

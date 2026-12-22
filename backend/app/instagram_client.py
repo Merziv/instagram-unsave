@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -185,21 +186,10 @@ class CurlCffiTransport:
 
 
 _CDN_OPS_CACHE_TTL_SECONDS = 3600.0
-_CDN_OPS_CACHE: dict[str, str] = {}
+_CDN_OPS_CACHE: dict[str, str] = {}  # only doc_ids found in JS files, never defaults
 _CDN_PROVIDERS_CACHE: dict[str, list[str]] = {}
 _CDN_SCANNED_URLS_CACHE: set[str] = set()
-_CDN_DISCOVERED_OPS_CACHE: set[str] = set()
 _CDN_CACHE_EXPIRES_AT: float = 0.0
-
-
-def _ensure_cdn_cache_fresh(now: float) -> None:
-    global _CDN_CACHE_EXPIRES_AT
-    if _CDN_CACHE_EXPIRES_AT and now >= _CDN_CACHE_EXPIRES_AT:
-        _CDN_OPS_CACHE.clear()
-        _CDN_PROVIDERS_CACHE.clear()
-        _CDN_SCANNED_URLS_CACHE.clear()
-        _CDN_DISCOVERED_OPS_CACHE.clear()
-        _CDN_CACHE_EXPIRES_AT = 0.0
 
 
 def clear_cdn_ops_cache() -> None:
@@ -208,7 +198,6 @@ def clear_cdn_ops_cache() -> None:
     _CDN_OPS_CACHE.clear()
     _CDN_PROVIDERS_CACHE.clear()
     _CDN_SCANNED_URLS_CACHE.clear()
-    _CDN_DISCOVERED_OPS_CACHE.clear()
     _CDN_CACHE_EXPIRES_AT = 0.0
 
 
@@ -260,6 +249,26 @@ def _parse_json_dict(text: str, content_type: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _require_complete_feed_page(
+    conn: dict[str, Any], feed_name: str
+) -> tuple[list[Any], dict[str, Any]]:
+    """Return (edges, page_info), or abort: a cut page must not look like the end of the feed."""
+    edges = conn.get("edges")
+    page_info = conn.get("page_info")
+    for field_name, ok in (
+        ("edges", isinstance(edges, list)),
+        ("page_info", isinstance(page_info, dict)),
+    ):
+        if not ok:
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR,
+                f"Instagram zwrócił niekompletną stronę listy {feed_name} (brak pola '{field_name}') "
+                "— przerwano, aby uniknąć fałszywego wyniku.",
+                retryable_read=False,
+            )
+    return edges, page_info
+
+
 class InstagramClient:
     """Async Instagram Polaris GraphQL client backed by a Firefox session cookie jar."""
 
@@ -293,19 +302,18 @@ class InstagramClient:
         self._scanned_js_urls: set[str] = set()
         self._discovered_ops: set[str] = set()
         if self._discover_cdn_ops:
-            now = time.monotonic()
-            _ensure_cdn_cache_fresh(now)
-            if now < _CDN_CACHE_EXPIRES_AT:
-                self._ops.update(_CDN_OPS_CACHE)
-                for name, pvs in _CDN_PROVIDERS_CACHE.items():
-                    self._providers[name] = list(pvs)
-                self._scanned_js_urls.update(_CDN_SCANNED_URLS_CACHE)
-                self._discovered_ops.update(_CDN_DISCOVERED_OPS_CACHE)
+            self._adopt_cdn_cache()
         self._lsd: str = ""
         self._fb_dtsg: str = ""
         self._tokens_bootstrapped: bool = False
         self._user_id_to_username: dict[str, str] = {}
         self._unsave_op_name: str = self._PRIMARY_UNSAVE_OP
+        # Awaited with is_write before each request beyond the one the caller counted.
+        self.before_extra_request: Callable[[bool], Awaitable[None]] | None = None
+
+    async def _wait_for_extra_request(self, *, is_write: bool) -> None:
+        if self.before_extra_request is not None:
+            await self.before_extra_request(is_write)
 
     def set_target_username(self, user_id: str, username: str) -> None:
         """Register username for a user_id (needed for resumed/verify-only runs)."""
@@ -379,7 +387,7 @@ class InstagramClient:
             raise InstagramSafetyAbort(
                 AbortCode.NETWORK_ERROR,
                 f"Błąd połączenia sieciowego z Instagramem: {exc}",
-                retryable_read=False,
+                retryable_read=True,
             ) from exc
 
         if send_cookies:
@@ -396,27 +404,23 @@ class InstagramClient:
         assert body is not None
         return body
 
+    def _adopt_cdn_cache(self) -> None:
+        if time.monotonic() >= _CDN_CACHE_EXPIRES_AT:
+            clear_cdn_ops_cache()
+        self._ops.update(_CDN_OPS_CACHE)
+        self._providers.update(_CDN_PROVIDERS_CACHE)
+        self._scanned_js_urls.update(_CDN_SCANNED_URLS_CACHE)
+        self._discovered_ops.update(_CDN_OPS_CACHE)
+
     async def _discover_ops_from_html(self, html: str) -> None:
         global _CDN_CACHE_EXPIRES_AT
-        if not self._discover_cdn_ops or self._discovered_ops >= set(self._ops.keys()):
+        if not self._discover_cdn_ops:
             return
-        now = time.monotonic()
-        _ensure_cdn_cache_fresh(now)
-        if now < _CDN_CACHE_EXPIRES_AT:
-            self._scanned_js_urls.update(_CDN_SCANNED_URLS_CACHE)
-            self._discovered_ops.update(_CDN_DISCOVERED_OPS_CACHE)
-            if self._discovered_ops >= set(self._ops.keys()):
-                return
+        self._adopt_cdn_cache()
 
-        js_urls = sorted(
-            {u.replace("\\/", "/") for u in _CDN_JS_RE.findall(html)}
-        )
-        unseen_urls = [u for u in js_urls if u not in self._scanned_js_urls][:25]
-        if not unseen_urls:
-            return
-
+        js_urls = {u.replace("\\/", "/") for u in _CDN_JS_RE.findall(html)}
+        unseen_urls = sorted(js_urls - self._scanned_js_urls)
         sem = asyncio.Semaphore(8)
-        fetched_urls: set[str] = set()
 
         async def _scan(url: str) -> None:
             async with sem:
@@ -431,26 +435,23 @@ class InstagramClient:
                     return
                 if resp.status_code != 200 or not resp.text:
                     return
-                fetched_urls.add(url)
+                _CDN_SCANNED_URLS_CACHE.add(url)
                 for name, doc_id in _OP_RE.findall(resp.text):
                     if name in self._ops:
-                        self._ops[name] = doc_id
-                        self._discovered_ops.add(name)
+                        _CDN_OPS_CACHE[name] = doc_id
                 for name, deps_raw in _GRAPHQL_DEPS_RE.findall(resp.text):
                     if name in self._ops:
                         pvs = sorted(set(_RELAY_PROVIDER_RE.findall(deps_raw)))
                         if pvs:
-                            self._providers[name] = pvs
+                            _CDN_PROVIDERS_CACHE[name] = pvs
 
-        await asyncio.gather(*(_scan(u) for u in unseen_urls))
-        if fetched_urls:
-            self._scanned_js_urls.update(fetched_urls)
-            _CDN_OPS_CACHE.update(self._ops)
-            for name, pvs in self._providers.items():
-                _CDN_PROVIDERS_CACHE[name] = list(pvs)
-            _CDN_SCANNED_URLS_CACHE.update(fetched_urls)
-            _CDN_DISCOVERED_OPS_CACHE.update(self._discovered_ops)
+        while unseen_urls and not self._discovered_ops >= self._ops.keys():
+            batch, unseen_urls = unseen_urls[:25], unseen_urls[25:]
             _CDN_CACHE_EXPIRES_AT = time.monotonic() + _CDN_OPS_CACHE_TTL_SECONDS
+            await asyncio.gather(*(_scan(u) for u in batch))
+            if _CDN_SCANNED_URLS_CACHE.isdisjoint(batch):
+                return  # The CDN does not answer; do not wait for a timeout of every file.
+            self._adopt_cdn_cache()
 
     async def _bootstrap_html(self, path: str) -> tuple[str, str | None]:
         """Fetch an Instagram HTML page to extract live lsd/fb_dtsg tokens and optional profile_id."""
@@ -483,7 +484,7 @@ class InstagramClient:
             raise InstagramSafetyAbort(
                 AbortCode.NETWORK_ERROR,
                 f"Instagram zwrócił błąd strony (HTTP {resp.status_code}) dla {path}.",
-                retryable_read=False,
+                retryable_read=resp.status_code >= 500,
             )
 
         html = resp.text
@@ -510,8 +511,9 @@ class InstagramClient:
         if self._lsd and self._fb_dtsg:
             return
         if not self._tokens_bootstrapped:
-            self._tokens_bootstrapped = True
+            await self._wait_for_extra_request(is_write=False)
             await self._bootstrap_html("/")
+            self._tokens_bootstrapped = True
         if not (self._lsd and self._fb_dtsg):
             raise InstagramSafetyAbort(
                 AbortCode.SESSION_EXPIRED,
@@ -664,6 +666,7 @@ class InstagramClient:
                 retryable_read=False,
             )
 
+        await self._wait_for_extra_request(is_write=False)
         body = await self._post_graphql(
             "PolarisProfilePageContentQuery",
             {"id": profile_id, "enable_integrity_filters": True},
@@ -699,9 +702,8 @@ class InstagramClient:
         user_id: str,
         max_id: str | None = None,
         count: int = 33,
-        username: str | None = None,
     ) -> FeedPage:
-        target_username = username or self._user_id_to_username.get(str(user_id))
+        target_username = self._user_id_to_username.get(str(user_id))
         if not target_username:
             prof_body = await self._post_graphql(
                 "PolarisProfilePageContentQuery",
@@ -716,6 +718,7 @@ class InstagramClient:
                     retryable_read=False,
                 )
             self._user_id_to_username[str(user_id)] = target_username
+            await self._wait_for_extra_request(is_write=False)
 
         base_data = {
             "count": count,
@@ -761,20 +764,18 @@ class InstagramClient:
                 retryable_read=False,
             )
 
-        edges = conn.get("edges")
+        edges, page_info = _require_complete_feed_page(conn, "postów")
         items: list[MediaItem] = []
-        if isinstance(edges, list):
-            for edge in edges:
-                node = edge.get("node", edge) if isinstance(edge, dict) else edge
-                items.append(
-                    self._parse_media_item(
-                        node,
-                        from_clips_endpoint=False,
-                        require_saved_flag=True,
-                    )
+        for edge in edges:
+            node = edge.get("node", edge) if isinstance(edge, dict) else edge
+            items.append(
+                self._parse_media_item(
+                    node,
+                    from_clips_endpoint=False,
+                    require_saved_flag=True,
                 )
+            )
 
-        page_info = conn.get("page_info") if isinstance(conn.get("page_info"), dict) else {}
         more_available = bool(page_info.get("has_next_page", False))
         raw_next = page_info.get("end_cursor")
         next_max_id = str(raw_next) if raw_next is not None and str(raw_next) != "" else None
@@ -843,25 +844,23 @@ class InstagramClient:
                 retryable_read=False,
             )
 
-        edges = conn.get("edges")
+        edges, page_info = _require_complete_feed_page(conn, "rolek")
         items: list[MediaItem] = []
-        if isinstance(edges, list):
-            for edge in edges:
-                node = edge.get("node", edge) if isinstance(edge, dict) else edge
-                media = (
-                    node.get("media", node)
-                    if isinstance(node, dict) and isinstance(node.get("media"), dict)
-                    else node
+        for edge in edges:
+            node = edge.get("node", edge) if isinstance(edge, dict) else edge
+            media = (
+                node.get("media", node)
+                if isinstance(node, dict) and isinstance(node.get("media"), dict)
+                else node
+            )
+            items.append(
+                self._parse_media_item(
+                    media,
+                    from_clips_endpoint=True,
+                    require_saved_flag=False,
                 )
-                items.append(
-                    self._parse_media_item(
-                        media,
-                        from_clips_endpoint=True,
-                        require_saved_flag=False,
-                    )
-                )
+            )
 
-        page_info = conn.get("page_info") if isinstance(conn.get("page_info"), dict) else {}
         more_available = bool(page_info.get("has_next_page", False))
         raw_next = page_info.get("end_cursor")
         next_max_id = str(raw_next) if raw_next is not None and str(raw_next) != "" else None
@@ -910,8 +909,11 @@ class InstagramClient:
         except InstagramSafetyAbort as exc:
             if (
                 exc.code not in _SECURITY_ABORT_CODES
+                # A network error or HTTP 5xx says nothing about the mutation itself.
+                and not exc.retryable_read
                 and self._unsave_op_name == self._PRIMARY_UNSAVE_OP
             ):
+                await self._wait_for_extra_request(is_write=True)
                 body = await self._post_graphql(self._FALLBACK_UNSAVE_OP, variables)
                 self._unsave_op_name = self._FALLBACK_UNSAVE_OP
             else:

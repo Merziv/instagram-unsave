@@ -852,7 +852,10 @@ export default function App(): JSX.Element {
                 liveEvent?.unsaved_count ?? activeRun.unsaved_items.length
               }
               failedCount={
-                liveEvent?.failed_count ?? activeRun.remaining_items.length
+                liveEvent?.failed_count ??
+                activeRun.remaining_items.filter(
+                  (item) => item.status !== "detected_not_attempted"
+                ).length
               }
               cooldownSeconds={liveEvent?.cooldown_seconds ?? null}
               stopping={stopping}

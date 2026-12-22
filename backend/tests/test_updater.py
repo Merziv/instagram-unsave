@@ -77,11 +77,6 @@ def _sample_release_payload(
     }
 
 
-# ---------------------------------------------------------------------------
-# 1. SemVer parsing & comparison + model contracts
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -149,11 +144,6 @@ def test_update_apply_result_model_validation() -> None:
             target_version="0.2.0",
             message="bad",
         )
-
-
-# ---------------------------------------------------------------------------
-# 2. Checksum parser & URL allowlist unit tests
-# ---------------------------------------------------------------------------
 
 
 def test_parse_sha256sums_formats_and_normalization() -> None:
@@ -251,11 +241,6 @@ def test_validate_download_url_allowlist() -> None:
     for bad_url in invalid_urls:
         with pytest.raises(UpdateError):
             validate_download_url(bad_url)
-
-
-# ---------------------------------------------------------------------------
-# 3. check_for_update: happy paths, draft/prerelease, errors, env overrides
-# ---------------------------------------------------------------------------
 
 
 async def test_check_for_update_available_and_headers(monkeypatch) -> None:
@@ -427,11 +412,6 @@ async def test_check_for_update_offline_and_timeout_never_raise() -> None:
     assert timeout_result.error
 
 
-# ---------------------------------------------------------------------------
-# 4. Valid SHA-256 download + verified redirects + auth token scoping
-# ---------------------------------------------------------------------------
-
-
 async def test_download_and_verify_update_follows_github_redirect_and_strips_token(
     tmp_path: Path,
 ) -> None:
@@ -498,11 +478,6 @@ async def test_download_and_verify_update_follows_github_redirect_and_strips_tok
     assert auth_by_url[checksum_cdn_url] is None
     assert auth_by_url[exe_initial_url] == "Bearer ghp_private_repo_token"
     assert auth_by_url[exe_cdn_url] is None
-
-
-# ---------------------------------------------------------------------------
-# 5. Review Focus #1: Tampered, truncated, or missing-checksum asset cleanup
-# ---------------------------------------------------------------------------
 
 
 async def test_download_rejects_tampered_and_truncated_assets_and_deletes_file(
@@ -694,11 +669,6 @@ async def test_download_rejects_missing_urls_and_path_traversal_asset_name(
             await updater.download_and_verify_update(bad_check, tmp_path / "bad_meta")
 
     assert requested == []
-
-
-# ---------------------------------------------------------------------------
-# 6. Review Focus #2: Untrusted URLs, HTTP downgrades, and bad redirects
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(

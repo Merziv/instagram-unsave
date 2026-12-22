@@ -185,14 +185,18 @@ class GitHubReleaseUpdater:
     async def check_for_update(self) -> UpdateCheckResult:
         """Query GitHub Releases API for the latest stable version; never raises unhandled."""
         can_self_update = self._resolve_can_self_update()
-        repo = self._resolve_github_repo()
-        if not _GITHUB_REPO_RE.match(repo):
+
+        def failed(message: str) -> UpdateCheckResult:
             return UpdateCheckResult(
                 status=UpdateStatus.ERROR,
                 current_version=self._current_version,
                 can_self_update=can_self_update,
-                error=f"Nieprawidłowa nazwa repozytorium GitHub: '{repo}'.",
+                error=message,
             )
+
+        repo = self._resolve_github_repo()
+        if not _GITHUB_REPO_RE.match(repo):
+            return failed(f"Nieprawidłowa nazwa repozytorium GitHub: '{repo}'.")
 
         api_url = f"https://api.github.com/repos/{repo}/releases/latest"
         headers = self._build_headers_for_url(
@@ -205,74 +209,36 @@ class GitHubReleaseUpdater:
                     api_url, headers=headers, follow_redirects=False
                 )
         except httpx.TimeoutException:
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error="Przekroczono czas oczekiwania podczas sprawdzania aktualizacji na GitHubie.",
+            return failed(
+                "Przekroczono czas oczekiwania podczas sprawdzania aktualizacji na GitHubie."
             )
         except httpx.HTTPError:
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error="Nie udało się połączyć z GitHubem, aby sprawdzić aktualizacje.",
-            )
+            return failed("Nie udało się połączyć z GitHubem, aby sprawdzić aktualizacje.")
 
         if response.status_code == 404:
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error="Nie znaleziono opublikowanego wydania w repozytorium GitHub.",
-            )
+            return failed("Nie znaleziono opublikowanego wydania w repozytorium GitHub.")
         if response.status_code == 403:
             remaining = response.headers.get("X-RateLimit-Remaining")
             if remaining == "0":
                 err_msg = "Przekroczono limit zapytań GitHub API. Spróbuj ponownie później."
             else:
                 err_msg = "Brak dostępu do wydań repozytorium GitHub (HTTP 403)."
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error=err_msg,
-            )
+            return failed(err_msg)
         if response.status_code == 401:
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error="Nieprawidłowy token dostępu GitHub (HTTP 401).",
-            )
+            return failed("Nieprawidłowy token dostępu GitHub (HTTP 401).")
         if response.status_code != 200:
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error=(
-                    f"Serwer GitHub zwrócił błąd HTTP {response.status_code} "
-                    "podczas sprawdzania aktualizacji."
-                ),
+            return failed(
+                f"Serwer GitHub zwrócił błąd HTTP {response.status_code} "
+                "podczas sprawdzania aktualizacji."
             )
 
         try:
             payload = response.json()
         except ValueError:
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error="Otrzymano nieprawidłową odpowiedź JSON z GitHub API.",
-            )
+            return failed("Otrzymano nieprawidłową odpowiedź JSON z GitHub API.")
 
         if not isinstance(payload, dict):
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error="Otrzymano nieprawidłowy format odpowiedzi z GitHub API.",
-            )
+            return failed("Otrzymano nieprawidłowy format odpowiedzi z GitHub API.")
 
         if payload.get("draft") or payload.get("prerelease"):
             return UpdateCheckResult(
@@ -283,23 +249,13 @@ class GitHubReleaseUpdater:
 
         tag_name = payload.get("tag_name")
         if not isinstance(tag_name, str) or not tag_name.strip():
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error="Najnowsze wydanie GitHub nie zawiera numeru wersji.",
-            )
+            return failed("Najnowsze wydanie GitHub nie zawiera numeru wersji.")
 
         try:
             latest_tuple = parse_semver(tag_name)
             newer = is_newer_version(self._current_version, tag_name)
         except ValueError:
-            return UpdateCheckResult(
-                status=UpdateStatus.ERROR,
-                current_version=self._current_version,
-                can_self_update=can_self_update,
-                error=f"Nieprawidłowy format wersji w wydaniu GitHub: '{tag_name}'.",
-            )
+            return failed(f"Nieprawidłowy format wersji w wydaniu GitHub: '{tag_name}'.")
 
         latest_version = ".".join(str(part) for part in latest_tuple)
         release_url = (

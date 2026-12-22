@@ -257,6 +257,17 @@ describe("ResultReport", () => {
     expect(screen.queryByRole("button", { name: /Wznów/i })).not.toBeInTheDocument();
   });
 
+  it("does not call the result verified when the check did not see some unsaved items", () => {
+    const report = makeBaseReport();
+    report.unsaved_items[1].status = "unsaved_unverified";
+    render(<ResultReport report={report} />);
+
+    expect(screen.queryByText("Zweryfikowano przeglądem read-only")).not.toBeInTheDocument();
+    const pill = screen.getByText("Zweryfikowano 2 z 3");
+    expect(pill).toHaveClass("verification-pill-discrepancy");
+    expect(pill).toHaveAttribute("title", expect.stringContaining("nie ma już na profilu"));
+  });
+
   it("renders verification discrepancies count when read-only check finds still-saved items", () => {
     const report = makeBaseReport({
       status: "partial_success",

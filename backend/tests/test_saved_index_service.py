@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -114,7 +115,7 @@ async def test_first_batch_populates_up_to_six_pages_and_respects_25_min_gap_on_
         now_fn=clock,
     )
 
-    resp1 = await svc.trigger_tick(_session("99"), viewer_username="me")
+    resp1 = await svc.trigger_tick(_session("99"))
     assert resp1.started is True
     await svc.wait_for_batch()
 
@@ -131,7 +132,7 @@ async def test_first_batch_populates_up_to_six_pages_and_respects_25_min_gap_on_
 
     # Rapid restart 5 minutes later must be blocked by 25-minute minimum gap.
     clock.advance(minutes=5)
-    resp2 = await svc.trigger_tick(_session("99"), viewer_username="me")
+    resp2 = await svc.trigger_tick(_session("99"))
     assert resp2.started is False
     assert resp2.reason == "min_batch_gap"
     assert len(clients) == 1
@@ -180,7 +181,7 @@ async def test_subsequent_batch_runs_head_sync_stopping_at_known_pk_then_tail_ba
         now_fn=clock,
     )
 
-    resp = await svc.trigger_tick(_session("99"), viewer_username="me")
+    resp = await svc.trigger_tick(_session("99"))
     assert resp.started is True
     await svc.wait_for_batch()
 
@@ -218,7 +219,7 @@ async def test_daily_budget_30_blocks_further_batches_until_window_expires(
         now_fn=clock,
     )
 
-    resp = await svc.trigger_tick(_session("99"), viewer_username="me")
+    resp = await svc.trigger_tick(_session("99"))
     assert resp.started is False
     assert resp.reason == "daily_budget_reached"
     assert called is False
@@ -247,7 +248,7 @@ async def test_security_or_429_abort_sets_24h_cooldown_with_zero_retries_and_clo
         now_fn=clock,
     )
 
-    resp = await svc.trigger_tick(_session("99"), viewer_username="me")
+    resp = await svc.trigger_tick(_session("99"))
     assert resp.started is True
     await svc.wait_for_batch()
 
@@ -258,32 +259,45 @@ async def test_security_or_429_abort_sets_24h_cooldown_with_zero_retries_and_clo
     assert summary.last_error is not None
 
     clock.advance(hours=2)
-    blocked = await svc.trigger_tick(_session("99"), viewer_username="me")
+    blocked = await svc.trigger_tick(_session("99"))
     assert blocked.started is False
     assert blocked.reason == "cooldown_active"
 
 
-async def test_expired_or_stuck_tail_cursor_marks_cursor_expired_without_looping(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "dead_page",
+    [
+        InstagramSafetyAbort(
+            AbortCode.NETWORK_ERROR, "Instagram zwrócił nieoczekiwany błąd (HTTP 400: fail)."
+        ),
+        SavedIndexPage(items=[], next_max_id="DEAD", more_available=True),
+    ],
+    ids=["expired", "repeated"],
+)
+async def test_dead_tail_cursor_restarts_the_history_from_the_top_in_the_next_batch(
+    tmp_path: Path, dead_page: SavedIndexPage | Exception
 ) -> None:
-    store = RunStore(tmp_path / "runs.db")
+    db = tmp_path / "runs.db"
+    RunStore(db)
+    with sqlite3.connect(db) as conn:  # a database where an older version gave up for good
+        conn.execute(
+            "ALTER TABLE saved_index_state ADD COLUMN cursor_expired INTEGER NOT NULL DEFAULT 1"
+        )
+    store = RunStore(db)
     clock = FakeClock()
-    store.get_or_create_saved_index_state("99", "me")
-    store.upsert_saved_index_items("99", [_item("k1", "alice")])
+    store.upsert_saved_index_items("99", [_item(pk, "alice") for pk in ("k1", "k2", "k3")])
     store.update_saved_index_state(
         "99",
-        tail_cursor="STUCK_CUR",
+        tail_cursor="DEAD",
         last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
     )
-
     client = FakeSavedClient(
         {
-            None: SavedIndexPage(items=[_item("k1", "alice")], next_max_id="H2", more_available=True),
-            "STUCK_CUR": SavedIndexPage(
-                items=[_item("k1", "alice")],
-                next_max_id="STUCK_CUR",
-                more_available=True,
-            ),
+            "DEAD": dead_page,
+            None: SavedIndexPage(items=[_item("k1", "alice")], next_max_id="P2", more_available=True),
+            "P2": SavedIndexPage(items=[_item("k2", "alice")], next_max_id="P3", more_available=True),
+            "P3": SavedIndexPage(items=[_item("k3", "alice")], next_max_id="P4", more_available=True),
+            "P4": SavedIndexPage(items=[_item("deep", "bob")], next_max_id=None, more_available=False),
         }
     )
     svc = SavedIndexService(
@@ -295,14 +309,19 @@ async def test_expired_or_stuck_tail_cursor_marks_cursor_expired_without_looping
         now_fn=clock,
     )
 
-    resp = await svc.trigger_tick(_session("99"), viewer_username="me")
-    assert resp.started is True
+    await svc.trigger_tick(_session("99"))
     await svc.wait_for_batch()
+    assert [cur for cur, _ in client.calls] == [None, "DEAD"]
+    assert "od początku" in (svc.get_summary("99").last_error or "")
 
-    assert [cur for cur, _ in client.calls] == [None, "STUCK_CUR"]
+    clock.advance(minutes=35)
+    await svc.trigger_tick(_session("99"))
+    await svc.wait_for_batch()
     summary = svc.get_summary("99")
-    assert summary.cursor_expired is True
-    assert summary.last_error is not None
+    assert [cur for cur, _ in client.calls][2:] == [None, None, "P2", "P3", "P4"]
+    assert summary.tail_complete is True
+    assert summary.indexed_count == 4
+    assert summary.last_error is None
 
 
 async def test_pause_for_scan_cancels_in_flight_batch_and_blocks_during_active_scan(
@@ -332,7 +351,7 @@ async def test_pause_for_scan_cancels_in_flight_batch_and_blocks_during_active_s
         now_fn=clock,
     )
 
-    resp = await svc.trigger_tick(_session("99"), viewer_username="me")
+    resp = await svc.trigger_tick(_session("99"))
     assert resp.started is True
     await asyncio.wait_for(entered_sleep.wait(), timeout=2.0)
 
@@ -345,7 +364,7 @@ async def test_pause_for_scan_cancels_in_flight_batch_and_blocks_during_active_s
     assert svc.get_summary("99").indexed_count == 1
     assert store.get_or_create_saved_index_state("99").tail_cursor == "CUR_1"
 
-    blocked = await svc.trigger_tick(_session("99"), viewer_username="me")
+    blocked = await svc.trigger_tick(_session("99"))
     assert blocked.started is False
     assert blocked.reason == "scan_active"
 
@@ -382,18 +401,16 @@ async def test_account_switch_and_auto_disabled_cancel_and_isolate(
         now_fn=clock,
     )
 
-    resp_a = await svc.trigger_tick(_session("11"), viewer_username="alice")
+    resp_a = await svc.trigger_tick(_session("11"))
     assert resp_a.started is True
     await asyncio.wait_for(entered_sleep.wait(), timeout=2.0)
 
-    # Disabling auto_enabled awaits cancellation, returns running=False immediately, and blocks future ticks.
     updated = await svc.set_auto_enabled("11", False)
     assert updated.auto_enabled is False
     assert updated.running is False
     assert client_a.closed is True
-    assert (await svc.trigger_tick(_session("11"), viewer_username="alice")).reason == "auto_disabled"
+    assert (await svc.trigger_tick(_session("11"))).reason == "auto_disabled"
 
-    # Switching to account 22 works cleanly and stays isolated.
     svc_fast = SavedIndexService(
         store=store,
         client_factory=lambda _s: client_b,
@@ -402,7 +419,7 @@ async def test_account_switch_and_auto_disabled_cancel_and_isolate(
         sleep_fn=_no_sleep,
         now_fn=clock,
     )
-    resp_b = await svc_fast.trigger_tick(_session("22"), viewer_username="bob")
+    resp_b = await svc_fast.trigger_tick(_session("22"))
     assert resp_b.started is True
     await svc_fast.wait_for_batch()
 
@@ -458,11 +475,11 @@ async def test_account_switch_waits_for_previous_batch_before_starting_new_one(
         now_fn=clock,
     )
 
-    r_a = await svc.trigger_tick(_session("11"), viewer_username="alice")
+    r_a = await svc.trigger_tick(_session("11"))
     assert r_a.started is True
     await asyncio.wait_for(a_entered.wait(), timeout=2.0)
 
-    r_b = await svc.trigger_tick(_session("22"), viewer_username="bob")
+    r_b = await svc.trigger_tick(_session("22"))
     assert r_b.started is True
     assert client_a.closed is True
     await svc.wait_for_batch()
@@ -495,7 +512,7 @@ async def test_pause_and_wait_drains_in_flight_fetch_before_returning(
         now_fn=clock,
     )
 
-    r = await svc.trigger_tick(_session("99"), viewer_username="me")
+    r = await svc.trigger_tick(_session("99"))
     assert r.started is True
     await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
 
@@ -517,7 +534,7 @@ async def test_transient_network_error_and_single_zero_insert_tail_page_do_not_b
         last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
     )
 
-    # Batch 1: transient NETWORK_ERROR on tail must NOT set cursor_expired=True.
+    # Batch 1: transient NETWORK_ERROR on tail must keep the cursor.
     client1 = FakeSavedClient(
         {
             None: SavedIndexPage(items=[_item("k1", "alice")], next_max_id="H2", more_available=True),
@@ -534,10 +551,8 @@ async def test_transient_network_error_and_single_zero_insert_tail_page_do_not_b
         sleep_fn=_no_sleep,
         now_fn=clock,
     )
-    await svc1.trigger_tick(_session("99"), viewer_username="me")
+    await svc1.trigger_tick(_session("99"))
     await svc1.wait_for_batch()
-    s1 = svc1.get_summary("99")
-    assert s1.cursor_expired is False
     assert store.get_or_create_saved_index_state("99").tail_cursor == "TAIL_A"
 
     # Batch 2: single zero-insert tail page with a fresh cursor advances cleanly and fetches new items on next page.
@@ -557,10 +572,9 @@ async def test_transient_network_error_and_single_zero_insert_tail_page_do_not_b
         sleep_fn=_no_sleep,
         now_fn=clock,
     )
-    await svc2.trigger_tick(_session("99"), viewer_username="me")
+    await svc2.trigger_tick(_session("99"))
     await svc2.wait_for_batch()
     s2 = svc2.get_summary("99")
-    assert s2.cursor_expired is False
     assert s2.tail_complete is True
     assert s2.indexed_count == 3
 
@@ -600,14 +614,14 @@ async def test_head_sync_persists_head_gap_cursor_when_over_two_pages_of_new_sav
     )
 
     # Batch 1 fetches head pages 1 and 2, hits max_head_requests_per_batch=2, persists head_gap_cursor="GAP_2".
-    await svc.trigger_tick(_session("99"), viewer_username="me")
+    await svc.trigger_tick(_session("99"))
     await svc.wait_for_batch()
     assert store.get_or_create_saved_index_state("99").head_gap_cursor == "GAP_2"
     assert svc.get_summary("99").indexed_count == 3  # old_anchor, new_1, new_2
 
     # Batch 2 resumes head_gap_cursor="GAP_2", captures new_3, hits old_anchor, clears head_gap_cursor.
     clock.advance(minutes=35)
-    await svc.trigger_tick(_session("99"), viewer_username="me")
+    await svc.trigger_tick(_session("99"))
     await svc.wait_for_batch()
     assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
     assert svc.get_summary("99").indexed_count == 4  # new_3 captured, not lost!
@@ -652,13 +666,13 @@ async def test_concurrent_trigger_tick_during_account_switch_spawns_only_one_bat
         now_fn=clock,
     )
 
-    first = await svc.trigger_tick(_session("11"), viewer_username="alice")
+    first = await svc.trigger_tick(_session("11"))
     assert first.started is True
     await asyncio.wait_for(a_entered.wait(), timeout=2.0)
 
     r1, r2 = await asyncio.gather(
-        svc.trigger_tick(_session("22"), viewer_username="bob"),
-        svc.trigger_tick(_session("22"), viewer_username="bob"),
+        svc.trigger_tick(_session("22")),
+        svc.trigger_tick(_session("22")),
     )
     await svc.wait_for_batch()
 
@@ -700,7 +714,7 @@ async def test_head_only_sync_and_expired_cooldown_clear_stale_last_error(
         now_fn=clock,
     )
 
-    res = await svc.trigger_tick(_session("99"), viewer_username="me")
+    res = await svc.trigger_tick(_session("99"))
     assert res.started is True
     await svc.wait_for_batch()
     assert svc.get_summary("99").last_error is None
@@ -715,3 +729,90 @@ async def test_head_only_sync_and_expired_cooldown_clear_stale_last_error(
     after_expiry = svc.get_summary("99")
     assert after_expiry.cooldown_until is None
     assert after_expiry.last_error is None
+
+
+async def test_second_burst_of_new_saves_keeps_the_gap_left_by_the_first(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    store.upsert_saved_index_items("99", [_item("old", "alice"), _item("burst1_top", "bob")])
+    store.update_saved_index_state(
+        "99",
+        head_gap_cursor="GAP_OF_BURST_1",
+        tail_complete=True,
+        last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
+    )
+    client = FakeSavedClient(
+        {
+            None: SavedIndexPage(items=[_item("n1", "bob")], next_max_id="N2", more_available=True),
+            "N2": SavedIndexPage(items=[_item("n2", "bob")], next_max_id="N3", more_available=True),
+            "N3": SavedIndexPage(
+                items=[_item("n3", "bob"), _item("burst1_top", "bob")],
+                next_max_id="X",
+                more_available=True,
+            ),
+            "GAP_OF_BURST_1": SavedIndexPage(
+                items=[_item("burst1_rest", "bob"), _item("old", "alice")],
+                next_max_id="Y",
+                more_available=True,
+            ),
+        }
+    )
+    svc = SavedIndexService(
+        store=store,
+        client_factory=lambda _s: client,
+        has_active_scan=lambda: False,
+        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
+        sleep_fn=_no_sleep,
+        now_fn=clock,
+    )
+
+    for _ in range(2):
+        await svc.trigger_tick(_session("99"))
+        await svc.wait_for_batch()
+        clock.advance(minutes=35)
+
+    assert store.get_saved_index_known_pks("99", ["n3", "burst1_rest"]) == {"n3", "burst1_rest"}
+    assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
+
+
+async def test_dead_gap_cursor_is_dropped_and_does_not_block_the_older_history(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    store.upsert_saved_index_items("99", [_item("new", "bob"), _item("old", "alice")])
+    store.update_saved_index_state(
+        "99",
+        head_gap_cursor="OLDER_GAP\nDEAD_GAP",
+        tail_cursor="DEEP",
+        last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
+    )
+    client = FakeSavedClient(
+        {
+            None: SavedIndexPage(items=[_item("new", "bob")], next_max_id="X", more_available=True),
+            "DEAD_GAP": InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR, "Instagram zwrócił nieoczekiwany błąd (HTTP 400: fail)."
+            ),
+            "OLDER_GAP": SavedIndexPage(
+                items=[_item("in_gap", "bob"), _item("old", "alice")],
+                next_max_id="Y",
+                more_available=True,
+            ),
+            "DEEP": SavedIndexPage(items=[_item("deep", "eve")], next_max_id=None, more_available=False),
+        }
+    )
+    svc = SavedIndexService(
+        store=store,
+        client_factory=lambda _s: client,
+        has_active_scan=lambda: False,
+        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
+        sleep_fn=_no_sleep,
+        now_fn=clock,
+    )
+
+    await svc.trigger_tick(_session("99"))
+    await svc.wait_for_batch()
+
+    assert [cur for cur, _ in client.calls] == [None, "DEAD_GAP", "OLDER_GAP", "DEEP"]
+    assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
+    assert svc.get_summary("99").tail_complete is True

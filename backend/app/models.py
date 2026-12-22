@@ -286,7 +286,6 @@ class SavedIndexSummary(BaseModel):
     auto_enabled: bool = True
     running: bool = False
     tail_complete: bool = False
-    cursor_expired: bool = False
     requests_last_24h: int = 0
     daily_limit: int = 30
     last_batch_at: str | None = None

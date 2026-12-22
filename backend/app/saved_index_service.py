@@ -33,7 +33,6 @@ class SavedIndexConfig:
     min_batch_gap_seconds: float = 25 * 60.0
     safety_cooldown_seconds: float = 24 * 3600.0
     max_head_requests_per_batch: int = 2
-    max_consecutive_zero_insert_tail_pages: int = 2
 
 
 class _IndexCancelledError(Exception):
@@ -124,7 +123,7 @@ class SavedIndexService:
     def record_item_unsaved(self, viewer_user_id: str, media_pk: str) -> None:
         if not viewer_user_id or not media_pk:
             return
-        self._store.remove_saved_index_item(viewer_user_id, media_pk, decrement_total=True)
+        self._store.remove_saved_index_item(viewer_user_id, media_pk)
 
     def _cancel_active_batch(self) -> None:
         if self._cancel_event is not None:
@@ -165,12 +164,7 @@ class SavedIndexService:
     async def shutdown(self) -> None:
         await self.pause_and_wait(timeout=2.0)
 
-    async def trigger_tick(
-        self,
-        session: SessionCookies,
-        *,
-        viewer_username: str | None = None,
-    ) -> SavedIndexTickResponse:
+    async def trigger_tick(self, session: SessionCookies) -> SavedIndexTickResponse:
         viewer_user_id = str(session.cookies.get("ds_user_id") or "").strip()
         if not viewer_user_id:
             return SavedIndexTickResponse(started=False, reason="missing_viewer_id", summary=None)
@@ -186,9 +180,7 @@ class SavedIndexService:
                 # Drain previous account's task cleanly so two accounts never hit Instagram concurrently.
                 await self.pause_and_wait(timeout=2.0)
 
-            state = self._store.get_or_create_saved_index_state(
-                viewer_user_id, viewer_username
-            )
+            state = self._store.get_or_create_saved_index_state(viewer_user_id)
 
             if not state.auto_enabled:
                 return SavedIndexTickResponse(
@@ -273,6 +265,17 @@ class SavedIndexService:
             extra_cancel_check=self._has_active_scan,
         )
 
+    def _restart_tail_in_next_batch(self, viewer_user_id: str) -> None:
+        # shortcut: re-reads pages already indexed (up to 30 a day); upgrade if cursors die often.
+        self._store.update_saved_index_state(
+            viewer_user_id,
+            tail_cursor=None,
+            last_error=(
+                "Kursor historii zapisanych przestał działać — "
+                "następna paczka zacznie od początku listy."
+            ),
+        )
+
     def _next_delay(self) -> float:
         low, high = self._config.inter_page_delay_range
         if high <= 0:
@@ -329,7 +332,7 @@ class SavedIndexService:
 
             # Phase A: Head sync (only when we already have indexed items; first batch starts tail from page 1).
             if initial_indexed_count > 0 and batch_requests < batch_budget:
-                # Phase A1: Catch brand-new saves from top of feed (or resume unfinished head gap).
+                # Phase A1: Catch brand-new saves from top of feed.
                 head_cursor: str | None = None
                 head_pages = 0
                 hit_known = False
@@ -351,17 +354,30 @@ class SavedIndexService:
 
                 # If >max_head_requests_per_batch pages of new saves arrived, persist head_gap_cursor
                 # so the next batch fills the gap instead of silently skipping older new saves.
+                # One line per burst, the newest last: a new burst must not replace an open gap.
+                state = self._store.get_or_create_saved_index_state(viewer_user_id)
+                gap_cursors = (state.head_gap_cursor or "").splitlines()
                 if not hit_known and head_cursor is not None:
+                    gap_cursors.append(head_cursor)
                     self._store.update_saved_index_state(
-                        viewer_user_id, head_gap_cursor=head_cursor
+                        viewer_user_id, head_gap_cursor="\n".join(gap_cursors)
                     )
                 else:
-                    # Phase A2: Drain any persisted head_gap_cursor from an earlier burst of saves.
-                    state = self._store.get_or_create_saved_index_state(viewer_user_id)
-                    gap_cursor = state.head_gap_cursor
-                    seen_gap_cursors: set[str] = {gap_cursor} if gap_cursor else set()
-                    while gap_cursor is not None and batch_requests < batch_budget:
-                        page = await _fetch_page(gap_cursor, "head")
+                    # Phase A2: Drain gaps persisted after earlier bursts of saves.
+                    seen_gap_cursors = set(gap_cursors)
+                    while gap_cursors and batch_requests < batch_budget:
+                        try:
+                            page = await _fetch_page(gap_cursors[-1], "head")
+                        except InstagramSafetyAbort as exc:
+                            if exc.code in _SECURITY_ABORT_CODES or "HTTP 400" not in exc.reason:
+                                raise
+                            # shortcut: the posts in this gap stay out of the index; upgrade to
+                            # a full re-read (about 540 requests for 27k posts) if it matters.
+                            gap_cursors.pop()
+                            self._store.update_saved_index_state(
+                                viewer_user_id, head_gap_cursor="\n".join(gap_cursors) or None
+                            )
+                            continue
                         candidate_pks = [item.media_pk for item in page.items]
                         known_pks = self._store.get_saved_index_known_pks(
                             viewer_user_id, candidate_pks
@@ -373,15 +389,12 @@ class SavedIndexService:
                             or not page.next_max_id
                             or page.next_max_id in seen_gap_cursors
                         ):
-                            self._store.update_saved_index_state(
-                                viewer_user_id, head_gap_cursor=None
-                            )
-                            gap_cursor = None
-                            break
-                        gap_cursor = page.next_max_id
-                        seen_gap_cursors.add(gap_cursor)
+                            gap_cursors.pop()
+                        else:
+                            gap_cursors[-1] = page.next_max_id
+                            seen_gap_cursors.add(page.next_max_id)
                         self._store.update_saved_index_state(
-                            viewer_user_id, head_gap_cursor=gap_cursor
+                            viewer_user_id, head_gap_cursor="\n".join(gap_cursors) or None
                         )
 
                 if head_pages > 0:
@@ -391,10 +404,9 @@ class SavedIndexService:
 
             # Phase B: Tail backfill deeper into saved history.
             state = self._store.get_or_create_saved_index_state(viewer_user_id)
-            if not state.tail_complete and not state.cursor_expired:
+            if not state.tail_complete:
                 tail_cursor = state.tail_cursor
                 seen_tail_cursors: set[str] = {tail_cursor} if tail_cursor else set()
-                consecutive_zero_inserts = 0
                 while batch_requests < batch_budget:
                     try:
                         page = await _fetch_page(tail_cursor, "tail")
@@ -402,20 +414,11 @@ class SavedIndexService:
                         if exc.code in _SECURITY_ABORT_CODES:
                             raise
                         if tail_cursor is not None and "HTTP 400" in exc.reason:
-                            self._store.update_saved_index_state(
-                                viewer_user_id,
-                                cursor_expired=True,
-                                last_error=(
-                                    "Kursor historii zapisanych wygasł po stronie Instagrama "
-                                    "(nowo zapisane posty nadal są odświeżane)."
-                                ),
-                            )
+                            self._restart_tail_in_next_batch(viewer_user_id)
                             return
                         raise
 
-                    inserted = self._store.upsert_saved_index_items(
-                        viewer_user_id, page.items
-                    )
+                    self._store.upsert_saved_index_items(viewer_user_id, page.items)
 
                     if not page.more_available or not page.next_max_id:
                         self._store.update_saved_index_state(
@@ -426,23 +429,8 @@ class SavedIndexService:
                         )
                         break
 
-                    if tail_cursor is not None and page.items and inserted == 0:
-                        consecutive_zero_inserts += 1
-                    else:
-                        consecutive_zero_inserts = 0
-
-                    if page.next_max_id in seen_tail_cursors or (
-                        consecutive_zero_inserts
-                        >= self._config.max_consecutive_zero_insert_tail_pages
-                    ):
-                        self._store.update_saved_index_state(
-                            viewer_user_id,
-                            cursor_expired=True,
-                            last_error=(
-                                "Kursor historii zapisanych przestał się przesuwać — "
-                                "zatrzymano głębokie dociąganie."
-                            ),
-                        )
+                    if page.next_max_id in seen_tail_cursors:
+                        self._restart_tail_in_next_batch(viewer_user_id)
                         break
 
                     tail_cursor = page.next_max_id

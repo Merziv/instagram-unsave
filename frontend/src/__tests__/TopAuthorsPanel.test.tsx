@@ -23,7 +23,6 @@ function makeSummary(
     auto_enabled: true,
     running: false,
     tail_complete: false,
-    cursor_expired: false,
     requests_last_24h: 6,
     daily_limit: 30,
     last_batch_at: "2026-12-21T17:00:00Z",

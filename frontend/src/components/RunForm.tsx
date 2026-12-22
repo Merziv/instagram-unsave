@@ -11,9 +11,9 @@ export interface RunFormProps {
   disabled: boolean;
   sessionInvalid: boolean;
   submitError: string | null;
-  targetUsername?: string;
-  onTargetUsernameChange?: (value: string) => void;
-  targetInputRef?: RefObject<HTMLInputElement | null>;
+  targetUsername: string;
+  onTargetUsernameChange: (value: string) => void;
+  targetInputRef: RefObject<HTMLInputElement | null>;
   onStart: (values: RunFormSubmitValues) => void;
 }
 
@@ -21,20 +21,11 @@ export function RunForm({
   disabled,
   sessionInvalid,
   submitError,
-  targetUsername: controlledTargetUsername,
+  targetUsername,
   onTargetUsernameChange,
   targetInputRef,
   onStart,
 }: RunFormProps): JSX.Element {
-  const [internalTargetUsername, setInternalTargetUsername] = useState("");
-  const targetUsername = controlledTargetUsername ?? internalTargetUsername;
-  const setTargetUsername = (value: string) => {
-    if (onTargetUsernameChange) {
-      onTargetUsernameChange(value);
-    } else {
-      setInternalTargetUsername(value);
-    }
-  };
   const [safetyPreset, setSafetyPreset] =
     useState<SafetyPresetName>("conservative");
   const [verifyAfter, setVerifyAfter] = useState(true);
@@ -74,7 +65,7 @@ export function RunForm({
                 value={targetUsername}
                 disabled={disabled}
                 placeholder="nazwa lub link do profilu"
-                onChange={(e) => setTargetUsername(e.target.value)}
+                onChange={(e) => onTargetUsernameChange(e.target.value)}
                 autoComplete="off"
               />
             </div>

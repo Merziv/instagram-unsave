@@ -6,7 +6,7 @@ import asyncio
 import random
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
@@ -42,20 +42,13 @@ async def await_or_cancel(
             return_when=asyncio.FIRST_COMPLETED,
         )
         if cancel_task in done and not work_task.done():
-            work_task.cancel()
-            try:
-                await work_task
-            except asyncio.CancelledError:
-                pass
             raise cancel_exc_factory()
         return await work_task
     finally:
-        if not cancel_task.done():
-            cancel_task.cancel()
-            try:
-                await cancel_task
-            except asyncio.CancelledError:
-                pass
+        # Also when the caller itself is cancelled: the work must not go on without it.
+        work_task.cancel()
+        cancel_task.cancel()
+        await asyncio.gather(work_task, cancel_task, return_exceptions=True)
 
 
 @dataclass(frozen=True)
@@ -68,7 +61,7 @@ class SafetyConfig:
     write_cooldown_range: tuple[float, float]
     max_requests_per_hour: int
     max_writes_per_hour: int
-    max_429_read_retries: int
+    max_429_read_retries: int  # also for network errors and HTTP 5xx
     backoff_base_seconds: float
 
 
@@ -150,20 +143,7 @@ def classify_response_error(
         )
 
     ctype = (content_type or "").lower()
-    if "json" not in ctype and "javascript" not in ctype:
-        if status_code == 429:
-            return InstagramSafetyAbort(
-                AbortCode.RATE_LIMITED,
-                "Instagram ograniczył liczbę zapytań (HTTP 429).",
-                retryable_read=True,
-            )
-        return InstagramSafetyAbort(
-            AbortCode.SESSION_EXPIRED,
-            f"Instagram zwrócił odpowiedź niebędącą JSON-em ({content_type or 'brak typu'}, HTTP {status_code}) — prawdopodobnie strona logowania lub wygasła sesja.",
-            retryable_read=False,
-        )
-
-    if not isinstance(body, dict):
+    if ("json" not in ctype and "javascript" not in ctype) or not isinstance(body, dict):
         if status_code == 429:
             return InstagramSafetyAbort(
                 AbortCode.RATE_LIMITED,
@@ -174,11 +154,11 @@ def classify_response_error(
             return InstagramSafetyAbort(
                 AbortCode.NETWORK_ERROR,
                 f"Instagram zwrócił błąd serwera (HTTP {status_code}) bez poprawnego obiektu JSON.",
-                retryable_read=False,
+                retryable_read=True,
             )
         return InstagramSafetyAbort(
             AbortCode.SESSION_EXPIRED,
-            f"Instagram zwrócił pustą lub nieprawidłową odpowiedź JSON (HTTP {status_code}) — sesja może być nieważna.",
+            f"Instagram zwrócił odpowiedź bez poprawnego obiektu JSON ({content_type or 'brak typu'}, HTTP {status_code}) — prawdopodobnie strona logowania lub wygasła sesja.",
             retryable_read=False,
         )
 
@@ -282,7 +262,7 @@ def classify_response_error(
         return InstagramSafetyAbort(
             AbortCode.NETWORK_ERROR,
             f"Instagram zwrócił błąd GraphQL: {detail}.",
-            retryable_read=False,
+            retryable_read=status_code >= 500,
         )
 
     if status_code >= 400 or status_val == "fail":
@@ -290,7 +270,7 @@ def classify_response_error(
         return InstagramSafetyAbort(
             AbortCode.NETWORK_ERROR,
             f"Instagram zwrócił nieoczekiwany błąd (HTTP {status_code}: {detail}).",
-            retryable_read=False,
+            retryable_read=status_code >= 500,
         )
 
     return None
@@ -305,15 +285,27 @@ class RateGovernor:
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: random.Random | None = None,
+        history: Sequence[tuple[float, bool]] = (),
+        on_request: Callable[[float, bool], None] | None = None,
     ) -> None:
         self.config = config
         self._clock = clock
         self._sleep_fn = sleep_fn
         self._rng = rng if rng is not None else random.Random()
-        self._request_timestamps: deque[float] = deque()
-        self._write_timestamps: deque[float] = deque()
+        # (time, is_write) of earlier requests still counted by the hourly limits.
+        self._request_timestamps = deque(at for at, _ in history)
+        self._write_timestamps = deque(at for at, is_write in history if is_write)
+        self._on_request = on_request
         self._read_count = 0
         self._write_count = 0
+
+    def _record_request(self, *, is_write: bool) -> None:
+        now = self._clock()
+        self._request_timestamps.append(now)
+        if is_write:
+            self._write_timestamps.append(now)
+        if self._on_request is not None:
+            self._on_request(now, is_write)
 
     def _prune(self, timestamps: deque[float], now: float) -> None:
         cutoff = now - WINDOW_SECONDS
@@ -397,7 +389,7 @@ class RateGovernor:
             slept += delay
 
         slept += await self._enforce_hourly_budgets(is_write=False, on_cooldown=on_cooldown)
-        self._request_timestamps.append(self._clock())
+        self._record_request(is_write=False)
         self._read_count += 1
         return slept
 
@@ -425,15 +417,14 @@ class RateGovernor:
             slept += delay
 
         slept += await self._enforce_hourly_budgets(is_write=True, on_cooldown=on_cooldown)
-        now = self._clock()
-        self._request_timestamps.append(now)
-        self._write_timestamps.append(now)
+        self._record_request(is_write=True)
         self._write_count += 1
         return slept
 
     async def wait_for_backoff(
         self,
         attempt: int,
+        reason: str,
         on_cooldown: CooldownCallback | None = None,
     ) -> float:
         exponent = max(0, attempt)
@@ -441,9 +432,10 @@ class RateGovernor:
         jitter = self._rng.uniform(0.0, self.config.backoff_base_seconds * 0.25)
         delay = base_wait + jitter
         if on_cooldown is not None:
-            await on_cooldown(
-                delay,
-                f"Przerwa bezpieczeństwa po ograniczeniu zapytań HTTP 429 — ponowienie za {delay:.0f} s...",
-            )
+            await on_cooldown(delay, f"{reason} Ponowienie za {delay:.0f} s...")
         await self._sleep_fn(delay)
-        return delay
+        slept = delay + await self._enforce_hourly_budgets(
+            is_write=False, on_cooldown=on_cooldown
+        )
+        self._record_request(is_write=False)
+        return slept

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
+from functools import partial
+from pathlib import Path
 
 import pytest
 
+import backend.app.main as app_main
 from backend.app.models import AbortCode, SafetyPresetName
 from backend.app.rate_limiter import (
     SAFETY_PRESETS,
     InstagramSafetyAbort,
     RateGovernor,
     SafetyConfig,
+    await_or_cancel,
     classify_response_error,
 )
 
@@ -187,7 +192,6 @@ async def test_sliding_window_prunes_expired_timestamps() -> None:
     await gov.wait_before_read()
     await gov.wait_before_read()
 
-    # Advance clock past the 3600s sliding window
     clock.now += 3601.0
     slept = await gov.wait_before_read()
     assert slept == 1.0
@@ -202,8 +206,8 @@ async def test_wait_for_backoff_grows_exponentially_and_notifies() -> None:
     async def on_cd(sec: float, msg: str) -> None:
         events.append((sec, msg))
 
-    first = await gov.wait_for_backoff(0, on_cooldown=on_cd)
-    second = await gov.wait_for_backoff(1, on_cooldown=on_cd)
+    first = await gov.wait_for_backoff(0, "Błąd sieci.", on_cooldown=on_cd)
+    second = await gov.wait_for_backoff(1, "Błąd sieci.", on_cooldown=on_cd)
 
     assert first >= cfg.backoff_base_seconds
     assert second >= cfg.backoff_base_seconds * 2
@@ -211,6 +215,39 @@ async def test_wait_for_backoff_grows_exponentially_and_notifies() -> None:
     assert len(events) == 2
     assert events[0][0] == first
     assert events[1][0] == second
+    assert events[0][1].startswith("Błąd sieci.")
+
+
+async def test_retry_after_backoff_counts_toward_the_hourly_limit() -> None:
+    clock = FakeClock()
+    recorded: list[bool] = []
+    gov = RateGovernor(
+        SAFETY_PRESETS[SafetyPresetName.CONSERVATIVE],
+        clock=clock,
+        sleep_fn=clock.sleep,
+        on_request=lambda _at, is_write: recorded.append(is_write),
+    )
+
+    await gov.wait_for_backoff(0, "Błąd sieci.")
+
+    assert recorded == [False]
+
+
+async def test_await_or_cancel_stops_the_work_when_its_caller_is_cancelled() -> None:
+    work_done = asyncio.Event()
+
+    async def work() -> None:
+        await asyncio.sleep(0.01)
+        work_done.set()
+
+    caller = asyncio.create_task(await_or_cancel(work(), asyncio.Event(), RuntimeError))
+    await asyncio.sleep(0)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    await asyncio.sleep(0.05)
+    assert not work_done.is_set()
 
 
 @pytest.mark.parametrize(
@@ -358,7 +395,23 @@ async def test_wait_for_backoff_grows_exponentially_and_notifies() -> None:
             "application/json",
             None,
             AbortCode.NETWORK_ERROR,
-            False,
+            True,
+        ),
+        (
+            502,
+            None,
+            "text/html",
+            None,
+            AbortCode.NETWORK_ERROR,
+            True,
+        ),
+        (
+            503,
+            None,
+            "application/json",
+            None,
+            AbortCode.NETWORK_ERROR,
+            True,
         ),
         (
             200,
@@ -412,3 +465,38 @@ def test_presets_exist_with_conservative_stricter_than_balanced() -> None:
     assert c.page_cooldown_range[0] > b.page_cooldown_range[0]
     assert c.write_cooldown_range[0] > b.write_cooldown_range[0]
     assert c.backoff_base_seconds > b.backoff_base_seconds
+
+
+async def test_hourly_limits_are_shared_by_all_runs_and_survive_a_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class HourlyPause(Exception):
+        pass
+
+    async def fake_sleep(seconds: float) -> None:
+        if seconds > 600.0:
+            raise HourlyPause
+
+    monkeypatch.setattr(app_main, "RateGovernor", partial(RateGovernor, sleep_fn=fake_sleep))
+
+    def new_run_after_restart() -> RateGovernor:
+        app = app_main.create_app(
+            db_path=tmp_path / "runs.db", frontend_dist_dir=tmp_path / "no_dist"
+        )
+        return app.state.governor_factory(SafetyPresetName.CONSERVATIVE)
+
+    first = new_run_after_restart()
+    for _ in range(25):
+        await first.wait_before_write()
+
+    second = new_run_after_restart()
+    for _ in range(15):
+        await second.wait_before_write()
+    with pytest.raises(HourlyPause):  # write number 41
+        await second.wait_before_write()
+
+    third = new_run_after_restart()
+    for _ in range(80):
+        await third.wait_before_read()
+    with pytest.raises(HourlyPause):  # request number 121: 40 writes and 80 reads came before
+        await third.wait_before_read()

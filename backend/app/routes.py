@@ -45,6 +45,7 @@ from backend.app.saved_index_service import SavedIndexService
 from backend.app.self_update import stage_windows_self_update
 from backend.app.unsave_service import (
     ActiveRunConflictError,
+    RunAccountMismatchError,
     RunNotResumableError,
     UnsaveService,
 )
@@ -361,6 +362,29 @@ async def verify_session(
             error=str(exc),
         )
 
+    store: RunStore = request.app.state.store
+    active_run_id = request.app.state.service.active_run_id
+    if active_run_id is not None:
+        # No request here: it would run next to the scan and outside its hourly limits.
+        viewer_id = str(session.cookies.get("ds_user_id") or "").strip()
+        owner = store.get_checkpoint(active_run_id).viewer_user_id
+        if not viewer_id or (owner and viewer_id != owner):
+            return SessionSummary(
+                valid=False,
+                profile_name=session.profile_name,
+                container=session.container,
+                error="Trwa skanowanie z innego konta. Sprawdź tę sesję po jego zakończeniu.",
+            )
+        known = store.get_or_create_saved_index_state(viewer_id)
+        return SessionSummary(
+            valid=True,
+            user_id=viewer_id,
+            username=known.viewer_username,
+            profile_name=session.profile_name,
+            container=session.container,
+            saved_total_count=known.total_saved_count,
+        )
+
     client = client_factory(session)
     saved_total_count: int | None = None
     count_security_abort: InstagramSafetyAbort | None = None
@@ -377,6 +401,14 @@ async def verify_session(
             except Exception:
                 saved_total_count = None
     except InstagramSafetyAbort as exc:
+        # An expired sign-in is no alarm: after signing in again the index may go on.
+        if exc.code in _SECURITY_ABORT_CODES - {
+            AbortCode.SESSION_EXPIRED,
+            AbortCode.LOGIN_REDIRECT,
+        }:
+            request.app.state.saved_index_service.record_safety_cooldown(
+                str(session.cookies.get("ds_user_id") or ""), exc.reason
+            )
         return SessionSummary(
             valid=False,
             profile_name=session.profile_name,
@@ -393,7 +425,6 @@ async def verify_session(
     finally:
         await client.aclose()
 
-    store: RunStore = request.app.state.store
     saved_index_service: SavedIndexService | None = getattr(
         request.app.state, "saved_index_service", None
     )
@@ -612,7 +643,7 @@ async def _start_existing_run_action(
         action(service, run_id, session)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.") from exc
-    except (ActiveRunConflictError, RunNotResumableError) as exc:
+    except (ActiveRunConflictError, RunAccountMismatchError, RunNotResumableError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     report = store.get_report(run_id)

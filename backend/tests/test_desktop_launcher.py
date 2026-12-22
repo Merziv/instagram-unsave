@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -634,3 +636,103 @@ def test_terminate_process_reaps_after_kill_fallback() -> None:
     assert proc.terminated is True
     assert proc.killed is True
     assert wait_calls == [0.2, 1.0]
+
+
+def test_second_copy_exits_without_touching_the_running_scan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import desktop_launcher
+    from backend.app.models import RunStatus, SafetyPresetName
+    from backend.app.run_store import RunStore
+
+    db_path = tmp_path / "not_created_yet" / "runs.db"
+    monkeypatch.setenv("IG_UNSAVE_DB_PATH", str(db_path))
+    notices: list[str] = []
+    monkeypatch.setattr(
+        desktop_launcher, "_notify_already_running", lambda: notices.append("shown"), raising=False
+    )
+    later_windows: list[str] = []
+    second_copy: list[tuple[int, RunStatus]] = []
+
+    def _launch(opener: Any) -> int:
+        return desktop_launcher.launch_desktop_app(
+            browser_finder=lambda: None,
+            fallback_opener=opener,
+            initial_heartbeat_timeout_s=0.1,
+            poll_interval_s=0.02,
+        )
+
+    def _start_second_copy_during_scan(_url: str) -> None:
+        store = RunStore(db_path)
+        run_id = store.create_run("creator", SafetyPresetName.CONSERVATIVE, verify_after=True)
+        exit_code = _launch(later_windows.append)
+        report = store.get_report(run_id)
+        assert report is not None
+        second_copy.append((exit_code, report.status))
+
+    assert _launch(_start_second_copy_during_scan) == 0
+    assert second_copy == [(0, RunStatus.RUNNING)]
+    assert notices == ["shown"]
+    assert later_windows == []
+
+    # The first copy is closed now, so the app starts normally again.
+    assert _launch(later_windows.append) == 0
+    assert len(later_windows) == 1
+
+
+def test_throttled_background_tab_does_not_stop_a_running_scan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import desktop_launcher
+    from backend.app.main import create_app
+    from backend.app.models import SessionCookies
+
+    class _StuckClient:
+        async def get_profile(self, _username: str) -> None:
+            await asyncio.sleep(60)
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setenv("IG_UNSAVE_DB_PATH", str(tmp_path / "runs.db"))
+    monkeypatch.setattr(
+        desktop_launcher,
+        "create_app",
+        partial(
+            create_app,
+            cookie_extractor=lambda profile, container: SessionCookies(
+                cookies={"sessionid": "s", "ds_user_id": "1"},
+                profile_name="p",
+                container=None,
+            ),
+            client_factory=lambda _session: _StuckClient(),
+        ),
+    )
+    alive_without_heartbeats: list[int] = []
+    tab_closed_at: list[float] = []
+    worker_errors: list[BaseException] = []
+
+    def _tab(url: str) -> None:
+        try:
+            with httpx.Client(base_url=url, timeout=5.0, trust_env=False) as client:
+                client.post("/api/app/heartbeat")
+                run = client.post("/api/runs", json={"target_username": "creator"}).json()
+                with client.stream("GET", f"/api/runs/{run['run_id']}/events"):
+                    time.sleep(1.2)  # no heartbeat for much longer than heartbeat_stale_s
+                    info = httpx.get(f"{url}/api/app/info", trust_env=False)
+                    alive_without_heartbeats.append(info.status_code)
+            tab_closed_at.append(time.monotonic())
+        except BaseException as exc:  # surfaced below
+            worker_errors.append(exc)
+
+    exit_code = desktop_launcher.launch_desktop_app(
+        browser_finder=lambda: None,
+        fallback_opener=lambda url: threading.Thread(target=_tab, args=(url,), daemon=True).start(),
+        heartbeat_stale_s=0.3,
+        poll_interval_s=0.02,
+    )
+
+    assert worker_errors == []
+    assert alive_without_heartbeats == [200]
+    assert exit_code == 0
+    assert time.monotonic() - tab_closed_at[0] < 5.0  # a closed tab still ends the app

@@ -404,28 +404,26 @@ def test_saved_index_schema_has_no_cookie_columns_and_aggregates_top_authors(tmp
     assert store.get_latest_saved_index_viewer_id() in {"viewer_a", "viewer_b"}
 
 
-def test_remove_saved_index_item_decrements_total_once_and_never_underflows(tmp_path: Path):
+def test_every_unsaved_item_lowers_the_total_which_never_goes_below_zero(tmp_path: Path):
     store = RunStore(tmp_path / "runs.db")
     store.get_or_create_saved_index_state("viewer_1", "user1")
-    store.update_saved_index_state("viewer_1", total_saved_count=1)
+    store.update_saved_index_state("viewer_1", total_saved_count=2)
     store.upsert_saved_index_items(
         "viewer_1",
         [SavedIndexItem(media_pk="p1", code="P1", kind=MediaKind.POST, author_username="creator")],
     )
 
-    # Removing unknown pk does not decrement total_saved_count.
-    assert store.remove_saved_index_item("viewer_1", "unknown_pk") is False
+    # The background index may not have reached this post yet, but it is no longer saved.
+    assert store.remove_saved_index_item("viewer_1", "not_indexed_pk") is False
     assert store.get_saved_index_summary("viewer_1").total_saved_count == 1
 
-    # First removal removes item and decrements 1 -> 0.
     assert store.remove_saved_index_item("viewer_1", "p1") is True
     summary = store.get_saved_index_summary("viewer_1")
     assert summary.indexed_count == 0
     assert summary.total_saved_count == 0
     assert summary.top_authors == []
 
-    # Second removal of same pk is a no-op and never underflows below 0.
-    assert store.remove_saved_index_item("viewer_1", "p1") is False
+    assert store.remove_saved_index_item("viewer_1", "p2") is False
     assert store.get_saved_index_summary("viewer_1").total_saved_count == 0
 
 
@@ -454,3 +452,49 @@ def test_saved_index_requests_24h_rolling_window_and_48h_prune(tmp_path: Path):
     finally:
         conn.close()
     assert remaining_rows == 3  # -49h row pruned on last record call
+
+
+def test_runs_table_from_older_version_gains_viewer_user_id(tmp_path: Path) -> None:
+    db = tmp_path / "runs.db"
+    old_run = RunStore(db).create_run("old", SafetyPresetName.CONSERVATIVE, verify_after=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute("ALTER TABLE runs DROP COLUMN viewer_user_id")
+
+    store = RunStore(db)
+    new_run = store.create_run(
+        "new", SafetyPresetName.CONSERVATIVE, verify_after=True, viewer_user_id="42"
+    )
+
+    assert store.get_checkpoint(old_run).viewer_user_id is None
+    assert store.get_checkpoint(new_run).viewer_user_id == "42"
+
+
+def test_scan_request_times_keep_only_the_last_hour(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    now = 1_000_000.0
+    store.record_scan_request(now - 3601.0, True)
+    store.record_scan_request(now - 3599.0, True)
+    store.record_scan_request(now - 10.0, False)
+
+    assert store.get_scan_request_times(now) == [(now - 3599.0, True), (now - 10.0, False)]
+    # After the system clock is set back, "future" times must not cause a pause of many hours.
+    assert store.get_scan_request_times(now - 86_400.0) == []
+
+
+def test_startup_drops_seen_media_of_runs_that_cannot_be_resumed(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    finished, resumable, crashed = (
+        store.create_run(name, SafetyPresetName.CONSERVATIVE, verify_after=False)
+        for name in ("finished", "resumable", "crashed")
+    )
+    for run_id in (finished, resumable, crashed):
+        store.record_seen_media_batch(run_id, [("pk1", MediaKind.POST)])
+    store.finalize_run(finished, RunStatus.SUCCESS, RunPhase.COMPLETED)
+    store.finalize_run(resumable, RunStatus.FAILED, RunPhase.ABORTED, resumable=True)
+
+    store.recover_interrupted_runs()
+    store.recover_interrupted_runs()  # also when no run was interrupted
+
+    assert store.get_seen_pks(finished) == set()
+    assert store.get_seen_pks(resumable) == {"pk1"}
+    assert store.get_seen_pks(crashed) == {"pk1"}

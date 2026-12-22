@@ -14,12 +14,13 @@ import time
 import webbrowser
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 import uvicorn
 
 from backend.app.main import create_app
+from backend.app.runtime_paths import get_default_db_path
 from backend.app.version import APP_VERSION
 
 _BROWSER_SPECS: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ...]], ...] = (
@@ -118,6 +119,43 @@ def _safe_write(stream: Any, message: str) -> None:
         stream.flush()
     except OSError:
         pass
+
+
+def _acquire_instance_lock(db_path: Path) -> BinaryIO | None:
+    """Lock a file next to the DB; None if another copy holds it. The OS frees it after a crash."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = db_path.with_name(f"{db_path.name}.lock").open("ab")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def _notify_already_running() -> None:
+    """Tell the user why this copy exits: a --noconsole app has no other way to say it."""
+    message = (
+        "Aplikacja jest już uruchomiona. Użyj otwartego okna. "
+        "Jeśli właśnie ją zamknięto, spróbuj ponownie za chwilę."
+    )
+    if sys.platform == "win32":
+        import ctypes
+
+        mb_iconinformation_setforeground = 0x40 | 0x10000
+        ctypes.windll.user32.MessageBoxW(
+            None, message, "InstagramUnsave", mb_iconinformation_setforeground
+        )
+    else:
+        _safe_write(sys.stderr, f"{message}\n")
 
 
 def _build_uvicorn_config(app: Any, *, host: str, port: int) -> uvicorn.Config:
@@ -337,10 +375,16 @@ def launch_desktop_app(
     work_area_provider: Callable[[], tuple[int, int, int, int] | None] | None = None,
     early_exit_threshold_s: float = 2.0,
     initial_heartbeat_timeout_s: float = 30.0,
-    heartbeat_stale_s: float = 20.0,
+    heartbeat_stale_s: float = 75.0,  # browsers may run a hidden tab's timers once a minute
     poll_interval_s: float = 0.25,
 ) -> int:
     """Start the embedded backend, open a dedicated desktop window, and shut down on close."""
+    # Before create_app: it marks every 'running' scan in the DB as interrupted.
+    instance_lock = _acquire_instance_lock(get_default_db_path())
+    if instance_lock is None:
+        _notify_already_running()
+        return 0
+
     port = find_free_port(host)
     url = f"http://{host}:{port}"
 
@@ -463,7 +507,7 @@ def launch_desktop_app(
                     if now - watchdog_started >= initial_heartbeat_timeout_s:
                         break
                 else:
-                    if now - hb > heartbeat_stale_s:
+                    if now - hb > heartbeat_stale_s and not app.state.service.has_open_stream():
                         break
                 shutdown_event.wait(timeout=poll_interval_s)
 
@@ -474,6 +518,7 @@ def launch_desktop_app(
         shutdown_event.set()
         server.should_exit = True
         server_thread.join(timeout=5.0)
+        instance_lock.close()
         _terminate_process(browser_proc_ref[0])
         _cleanup_temp_dir(tmp_profile)
 

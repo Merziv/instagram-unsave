@@ -469,7 +469,7 @@ async def test_aclose_clears_cookies_and_wraps_transport_errors() -> None:
     with pytest.raises(InstagramSafetyAbort) as exc:
         await client.get_profile("creator")
     assert exc.value.code == AbortCode.NETWORK_ERROR
-    assert exc.value.retryable_read is False
+    assert exc.value.retryable_read is True
 
     await client.aclose()
     assert transport.closed is True
@@ -700,3 +700,177 @@ async def test_fetch_saved_posts_page_classifies_rate_limit_and_checkpoint_abort
     with pytest.raises(InstagramSafetyAbort) as exc2:
         await client.fetch_saved_posts_page()
     assert exc2.value.code == AbortCode.CHECKPOINT_REQUIRED
+
+
+@pytest.mark.parametrize("feed", ["posts", "reels"])
+@pytest.mark.parametrize(
+    ("connection", "missing"),
+    [
+        ({"edges": None, "page_info": {"has_next_page": False}}, "edges"),
+        ({"edges": []}, "page_info"),
+    ],
+    ids=["no_edges", "no_page_info"],
+)
+async def test_incomplete_feed_page_aborts_instead_of_looking_like_the_end(
+    feed: str, connection: dict[str, Any], missing: str
+) -> None:
+    data = (
+        {"xdt_api__v1__feed__user_timeline_graphql_connection": connection}
+        if feed == "posts"
+        else {"fetch__XDTUserDict": {"clips_connection": connection}}
+    )
+    client = InstagramClient(
+        _session(),
+        transport=MockTransport([_html_bootstrap(profile_id=None), _gql_resp({"data": data})]),
+    )
+    client.set_target_username("555", "creator")
+    fetch = client.fetch_posts_page if feed == "posts" else client.fetch_reels_page
+
+    with pytest.raises(InstagramSafetyAbort) as exc:
+        await fetch("555")
+    assert exc.value.code == AbortCode.NETWORK_ERROR
+    assert missing in exc.value.reason
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("timeout"),
+        HttpResponse(502, {"content-type": "text/html"}, "<html>Bad Gateway</html>", {}),
+        HttpResponse(500, {"content-type": "application/json"}, '{"message": "oops"}', {}),
+    ],
+    ids=["timeout", "html_502", "json_500"],
+)
+async def test_unsave_sends_no_second_mutation_when_the_first_may_have_worked(
+    failure: HttpResponse | Exception,
+) -> None:
+    transport = MockTransport([_html_bootstrap(profile_id=None), failure])
+    client = InstagramClient(_session(), transport=transport)
+
+    with pytest.raises(InstagramSafetyAbort) as exc:
+        await client.unsave_media("101")
+
+    assert exc.value.code == AbortCode.NETWORK_ERROR
+    assert len(transport.calls) == 2  # token page + one mutation
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("timeout"),
+        HttpResponse(502, {"content-type": "text/html"}, "<html>Bad Gateway</html>", {}),
+    ],
+    ids=["timeout", "html_502"],
+)
+async def test_token_page_that_failed_once_is_fetched_again(
+    failure: HttpResponse | Exception,
+) -> None:
+    transport = MockTransport(
+        [
+            failure,
+            _html_bootstrap(profile_id=None),
+            _gql_resp({"data": {"user": {"pk": "99", "username": "viewer"}}}),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+
+    with pytest.raises(InstagramSafetyAbort) as exc:
+        await client.verify_session()
+    assert exc.value.code == AbortCode.NETWORK_ERROR
+    assert exc.value.retryable_read is True
+
+    assert await client.verify_session() == ("99", "viewer")
+
+
+async def test_every_request_beyond_the_first_asks_the_limiter() -> None:
+    transport = MockTransport(
+        [
+            _html_bootstrap(profile_id=None),
+            _gql_resp({"errors": [{"message": "unknown doc_id"}], "data": None}),
+            _gql_resp({"data": {"xig_media_unsave": {"media": {"id": "101_555"}}}}),
+            _html_bootstrap(profile_id="555"),
+            _gql_resp({"data": {"user": {"pk": "555", "username": "creator"}}}),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+    asked: list[tuple[int, bool]] = []
+
+    async def limiter(is_write: bool) -> None:
+        asked.append((len(transport.calls), is_write))
+
+    client.before_extra_request = limiter
+    await client.unsave_media("101")
+    await client.get_profile("creator")
+
+    # Before the token page, the fallback mutation and the second request of get_profile.
+    assert asked == [(0, False), (2, True), (4, False)]
+
+
+def _js_url(name: str) -> str:
+    return f"https://static.cdninstagram.com/rsrc.php/v4/{name}.js"
+
+
+class PageTransport:
+    """Serves one HTML page that lists *files*, and each file's body by its name."""
+
+    def __init__(self, files: dict[str, str], *, cdn_down: bool = False) -> None:
+        self.files = files
+        self.cdn_down = cdn_down
+        self.js_calls = 0
+
+    async def request(self, method: str, url: str, **_kwargs: Any) -> HttpResponse:
+        if url.endswith(".js"):
+            self.js_calls += 1
+            if self.cdn_down:
+                raise RuntimeError("timeout")
+            body = self.files[url.rsplit("/", 1)[1][: -len(".js")]]
+            return HttpResponse(200, {"content-type": "application/javascript"}, body, {})
+        scripts = "".join(f'<script src="{_js_url(name)}"></script>' for name in self.files)
+        html = _html_bootstrap(profile_id=None).text + scripts
+        return HttpResponse(200, {"content-type": "text/html"}, html, {})
+
+
+def _op_js(doc_id: str) -> str:
+    return (
+        '__d("PolarisPostRootQuery_instagramRelayOperation",[],'
+        f'(function(t,n,r,o,a,i){{a.exports="{doc_id}"}}),null);'
+    )
+
+
+async def test_client_with_old_defaults_does_not_overwrite_discovered_doc_ids() -> None:
+    clear_cdn_ops_cache()
+    try:
+        older = InstagramClient(
+            _session(), transport=PageTransport({"other": "x"}), discover_cdn_ops=True
+        )
+        newer = InstagramClient(
+            _session(), transport=PageTransport({"ops": _op_js("123")}), discover_cdn_ops=True
+        )
+        await newer._bootstrap_html("/")
+        await older._bootstrap_html("/")
+
+        latest = InstagramClient(_session(), transport=PageTransport({}), discover_cdn_ops=True)
+        assert older._ops["PolarisPostRootQuery"] == "123"
+        assert latest._ops["PolarisPostRootQuery"] == "123"
+    finally:
+        clear_cdn_ops_cache()
+
+
+async def test_reads_every_js_file_of_a_page_but_stops_when_the_cdn_is_down() -> None:
+    clear_cdn_ops_cache()
+    try:
+        files = {f"f{n:03}": "x" for n in range(60)} | {"z_last": _op_js("456")}
+        client = InstagramClient(
+            _session(), transport=PageTransport(files), discover_cdn_ops=True
+        )
+        await client._bootstrap_html("/")
+        assert client._ops["PolarisPostRootQuery"] == "456"
+
+        clear_cdn_ops_cache()
+        down = PageTransport(files, cdn_down=True)
+        await InstagramClient(
+            _session(), transport=down, discover_cdn_ops=True
+        )._bootstrap_html("/")
+        assert down.js_calls == 25
+    finally:
+        clear_cdn_ops_cache()

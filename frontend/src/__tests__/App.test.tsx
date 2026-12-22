@@ -155,7 +155,6 @@ beforeEach(() => {
     auto_enabled: true,
     running: false,
     tail_complete: false,
-    cursor_expired: false,
     requests_last_24h: 0,
     daily_limit: 30,
     last_batch_at: null,
@@ -174,7 +173,6 @@ beforeEach(() => {
     auto_enabled: autoEnabled,
     running: false,
     tail_complete: false,
-    cursor_expired: false,
     requests_last_24h: 0,
     daily_limit: 30,
     last_batch_at: null,
@@ -223,7 +221,6 @@ describe("App", () => {
     const containerSelect = screen.getByLabelText(/Kontener/i);
     expect(within(containerSelect).getByText("Work")).toBeInTheDocument();
 
-    // Automatically verifies default Firefox session on startup
     await waitFor(() => {
       expect(mockedApi.verifySession).toHaveBeenCalledTimes(1);
       expect(mockedApi.verifySession).toHaveBeenCalledWith("default-release", null);
@@ -231,7 +228,6 @@ describe("App", () => {
     expect(await screen.findByText(/@logged_user/)).toBeInTheDocument();
     expect(screen.getByText(/99/)).toBeInTheDocument();
 
-    // Manual re-check still works
     await user.click(screen.getByRole("button", { name: /Sprawdź sesję/i }));
     await waitFor(() => {
       expect(mockedApi.verifySession).toHaveBeenCalledTimes(2);
@@ -258,7 +254,6 @@ describe("App", () => {
     );
     expect(capturedOnEvent).not.toBeNull();
 
-    // Deliver progress SSE event
     act(() => {
       capturedOnEvent?.({
         run_id: "run-100",
@@ -280,7 +275,6 @@ describe("App", () => {
     const counters = screen.getByTestId("live-counters");
     expect(within(counters).getByText("33")).toBeInTheDocument();
 
-    // Deliver cooldown SSE event
     act(() => {
       capturedOnEvent?.({
         run_id: "run-100",
@@ -304,7 +298,6 @@ describe("App", () => {
       within(cooldownBanner).getByText(/ochrona przed rate limit/i)
     ).toBeInTheDocument();
 
-    // Deliver done SSE event with final ResultReport
     const finalReport = makeSuccessReport();
     act(() => {
       capturedOnEvent?.({
@@ -394,7 +387,6 @@ describe("App", () => {
       "Sprawdzanie sesji..."
     );
 
-    // Switch profile before startup check resolves
     await user.selectOptions(screen.getByLabelText(/Profil Firefox/i), "work-profile");
     expect(screen.queryByTestId("session-checking")).not.toBeInTheDocument();
 
@@ -526,7 +518,6 @@ describe("App", () => {
       // Never auto-applies update without explicit user click
       expect(mockedApi.applyUpdate).not.toHaveBeenCalled();
 
-      // Heartbeat sent immediately on mount and registered at 5000ms interval
       expect(mockedApi.sendHeartbeat).toHaveBeenCalledTimes(1);
       expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 5000);
       act(() => {
@@ -534,20 +525,17 @@ describe("App", () => {
       });
       expect(mockedApi.sendHeartbeat).toHaveBeenCalledTimes(2);
 
-      // Dismiss hides the banner for the session
       await user.click(screen.getByRole("button", { name: /Później/i }));
       expect(
         screen.queryByText(/Dostępna nowa wersja v0\.2\.0/i)
       ).not.toBeInTheDocument();
 
-      // Manual check clears dismissal and re-checks
       await user.click(screen.getByRole("button", { name: /Sprawdź aktualizacje/i }));
       await waitFor(() => {
         expect(mockedApi.checkForUpdate).toHaveBeenCalledTimes(2);
       });
       expect(await screen.findByText(/Dostępna nowa wersja v0\.2\.0/i)).toBeInTheDocument();
 
-      // Explicit user click triggers applyUpdate and displays confirmation
       await user.click(screen.getByRole("button", { name: /Pobierz i zaktualizuj/i }));
       await waitFor(() => {
         expect(mockedApi.applyUpdate).toHaveBeenCalledTimes(1);
@@ -593,20 +581,17 @@ describe("App", () => {
       screen.queryByText(/Nie udało się połączyć z GitHub\./i)
     ).not.toBeInTheDocument();
 
-    // Clicking manual update check surfaces the non-blocking error notice
     await user.click(screen.getByRole("button", { name: /Sprawdź aktualizacje/i }));
     expect(
       await screen.findByText(/Nie udało się połączyć z GitHub\./i)
     ).toBeInTheDocument();
 
-    // Firefox profiles and automatic session verification still work normally
     expect(await screen.findByText(/@offline_tester/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Sprawdź sesję/i }));
     await waitFor(() => {
       expect(mockedApi.verifySession).toHaveBeenCalledTimes(2);
     });
 
-    // Starting a scan is NOT blocked by update failure
     await user.type(screen.getByLabelText(/Konto docelowe/i), "target_user");
     await user.click(screen.getByRole("button", { name: /Rozpocznij usuwanie/i }));
     await waitFor(() => {
@@ -680,7 +665,6 @@ describe("App", () => {
       auto_enabled: true,
       running: false,
       tail_complete: false,
-      cursor_expired: false,
       requests_last_24h: 6,
       daily_limit: 30,
       last_batch_at: "2026-12-21T17:00:00Z",
@@ -747,7 +731,6 @@ describe("App", () => {
       auto_enabled: true,
       running: false,
       tail_complete: false,
-      cursor_expired: false,
       requests_last_24h: 1,
       daily_limit: 30,
       last_batch_at: null,
@@ -801,7 +784,6 @@ describe("App", () => {
           auto_enabled: true,
           running: false,
           tail_complete: false,
-          cursor_expired: false,
           requests_last_24h: 1,
           daily_limit: 30,
           last_batch_at: null,
@@ -832,7 +814,6 @@ describe("App", () => {
         auto_enabled: true,
         running: false,
         tail_complete: false,
-        cursor_expired: false,
         requests_last_24h: 1,
         daily_limit: 30,
         last_batch_at: null,

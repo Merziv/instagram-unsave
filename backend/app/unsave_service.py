@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TypeVar
 
-from backend.app.instagram_client import FeedPage, InstagramClient
+from backend.app.instagram_client import (
+    _SECURITY_ABORT_CODES,
+    FeedPage,
+    InstagramClient,
+)
 from backend.app.models import (
     AbortCode,
     CountBreakdown,
@@ -53,6 +58,10 @@ class RunNotResumableError(Exception):
     """Raised when attempting to resume a completed or safety-blocked run."""
 
 
+class RunAccountMismatchError(Exception):
+    """Raised when a run is resumed or verified with a different Instagram account."""
+
+
 class _UserCancelledError(Exception):
     """Internal sentinel raised when the user requests safe stop."""
 
@@ -69,6 +78,27 @@ class _RunProgressState:
     restore_phase: RunPhase | None = None
 
 
+def _viewer_user_id(session: SessionCookies) -> str:
+    return str(session.cookies.get("ds_user_id") or "").strip()
+
+
+def _next_cursor(page: FeedPage, seen_cursors: set[str]) -> str | None:
+    """Return the next page's cursor, or None at the real end of the feed."""
+    if not page.more_available:
+        return None
+    cursor = page.next_max_id
+    if cursor is None or cursor in seen_cursors:
+        problem = "nie podał jej kursora" if cursor is None else "powtórzył poprzedni kursor"
+        raise InstagramSafetyAbort(
+            AbortCode.NETWORK_ERROR,
+            f"Instagram zapowiedział kolejną stronę listy, ale {problem} "
+            "— przerwano, aby nie uznać uciętej listy za pełną.",
+            retryable_read=False,
+        )
+    seen_cursors.add(cursor)
+    return cursor
+
+
 async def _await_or_cancel(coro: Awaitable[T], cancel_event: asyncio.Event) -> T:
     return await await_or_cancel(coro, cancel_event, _UserCancelledError)
 
@@ -83,19 +113,27 @@ class UnsaveService:
         governor_factory: Callable[[SafetyPresetName], RateGovernor],
         *,
         on_item_unsaved: Callable[[str, str], None] | None = None,
+        on_account_alarm: Callable[[str, str], None] | None = None,
     ) -> None:
         self._store = store
         self._client_factory = client_factory
         self._governor_factory = governor_factory
         self._on_item_unsaved = on_item_unsaved
+        self._on_account_alarm = on_account_alarm
         self._active_run_id: str | None = None
         self._active_task: asyncio.Task[None] | None = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._subscribers: dict[str, list[asyncio.Queue[RunEvent | None]]] = {}
+        # (monotonic time, event) of the active run, for a page opened in the middle of it.
+        self._last_event: tuple[float, RunEvent] | None = None
 
     def has_active_run(self) -> bool:
         return self._active_task is not None and not self._active_task.done()
+
+    def has_open_stream(self) -> bool:
+        """True while a page is connected to the live events of a run."""
+        return bool(self._subscribers)
 
     def _ensure_no_active_run(self) -> None:
         if self.has_active_run():
@@ -111,6 +149,15 @@ class UnsaveService:
         self._active_task = task
         self._tasks[run_id] = task
 
+    def _ensure_same_account(self, checkpoint: RunCheckpoint, session: SessionCookies) -> None:
+        # Runs saved before this column existed have no known owner, so they are let through.
+        owner = checkpoint.viewer_user_id
+        if owner and owner != _viewer_user_id(session):
+            raise RunAccountMismatchError(
+                "Tę operację uruchomiono z innego konta Instagram niż wybrana sesja Firefox. "
+                "Wybierz profil i kontener tamtego konta, a potem spróbuj ponownie."
+            )
+
     def start_run(
         self,
         target_username: str,
@@ -119,7 +166,9 @@ class UnsaveService:
         verify_after: bool = True,
     ) -> str:
         self._ensure_no_active_run()
-        run_id = self._store.create_run(target_username, safety_preset, verify_after)
+        run_id = self._store.create_run(
+            target_username, safety_preset, verify_after, _viewer_user_id(session)
+        )
         self._launch_task(run_id, self._execute_scan_and_unsave(run_id, session))
         return run_id
 
@@ -133,6 +182,7 @@ class UnsaveService:
                 "Tej operacji nie można wznowić (została już zakończona lub zatrzymana ze względów bezpieczeństwa konta)."
             )
         checkpoint = self._store.get_checkpoint(run_id)
+        self._ensure_same_account(checkpoint, session)
         self._store.update_progress(
             run_id,
             status=RunStatus.RUNNING,
@@ -154,6 +204,7 @@ class UnsaveService:
         report = self._store.get_report(run_id)
         if report is None:
             raise KeyError(f"Run '{run_id}' not found.")
+        self._ensure_same_account(self._store.get_checkpoint(run_id), session)
         self._store.update_progress(
             run_id,
             status=RunStatus.RUNNING,
@@ -228,6 +279,12 @@ class UnsaveService:
             queue: asyncio.Queue[RunEvent | None] = asyncio.Queue()
             self._subscribers.setdefault(run_id, []).append(queue)
             try:
+                if self._last_event is not None:
+                    emitted_at, last = self._last_event
+                    if last.cooldown_seconds is not None:
+                        left = last.cooldown_seconds - (time.monotonic() - emitted_at)
+                        last = last.model_copy(update={"cooldown_seconds": max(0.0, left)})
+                    yield last
                 while True:
                     event = await queue.get()
                     if event is None:
@@ -273,6 +330,7 @@ class UnsaveService:
             cooldown_seconds=cooldown_seconds,
             report=report,
         )
+        self._last_event = (time.monotonic(), event)
         self._broadcast(run_id, event)
 
     def _init_state_from_report(
@@ -282,20 +340,33 @@ class UnsaveService:
         if existing is None:
             return _RunProgressState(phase=phase, viewer_user_id=viewer_user_id)
         unsaved_pks = {item.media_pk for item in existing.unsaved_items}
-        failed_pks = {item.media_pk for item in existing.remaining_items}
+        remaining_pks = {item.media_pk for item in existing.remaining_items}
         return _RunProgressState(
             phase=phase,
             viewer_user_id=viewer_user_id,
             scanned_posts=existing.scanned_posts,
             scanned_reels=existing.scanned_reels,
-            tracked_saved_pks=unsaved_pks | failed_pks,
+            tracked_saved_pks=unsaved_pks | remaining_pks,
             unsaved_pks=unsaved_pks,
-            failed_pks=failed_pks,
+            failed_pks={
+                item.media_pk
+                for item in existing.remaining_items
+                if item.status != ItemStatus.DETECTED_NOT_ATTEMPTED
+            },
         )
 
     def _notify_item_unsaved(self, viewer_user_id: str, media_pk: str) -> None:
         if self._on_item_unsaved is not None and viewer_user_id and media_pk:
             self._on_item_unsaved(viewer_user_id, media_pk)
+
+    def _notify_account_alarm(self, viewer_user_id: str, exc: BaseException) -> None:
+        if (
+            self._on_account_alarm is not None
+            and viewer_user_id
+            and isinstance(exc, InstagramSafetyAbort)
+            and exc.code in _SECURITY_ABORT_CODES
+        ):
+            self._on_account_alarm(viewer_user_id, exc.reason)
 
     def _make_cooldown_hook(
         self, run_id: str, state: _RunProgressState
@@ -303,8 +374,8 @@ class UnsaveService:
         async def _on_cooldown(seconds: float, message: str) -> None:
             if state.phase != RunPhase.COOLDOWN:
                 state.restore_phase = state.phase
+            # Live-only phase: crash recovery needs the real phase to stay in the DB.
             state.phase = RunPhase.COOLDOWN
-            self._store.update_progress(run_id, phase=RunPhase.COOLDOWN)
             self._emit(
                 run_id,
                 event_type="cooldown",
@@ -315,11 +386,28 @@ class UnsaveService:
 
         return _on_cooldown
 
-    def _restore_phase_after_cooldown(self, run_id: str, state: _RunProgressState) -> None:
+    def _restore_phase_after_cooldown(self, state: _RunProgressState) -> None:
         if state.phase == RunPhase.COOLDOWN and state.restore_phase is not None:
             state.phase = state.restore_phase
             state.restore_phase = None
-            self._store.update_progress(run_id, phase=state.phase)
+
+    def _limit_extra_requests(
+        self,
+        run_id: str,
+        client: InstagramClient,
+        governor: RateGovernor,
+        cancel_event: asyncio.Event,
+        state: _RunProgressState,
+    ) -> None:
+        """Put requests the client adds on its own under the same hourly limits."""
+        on_cooldown = self._make_cooldown_hook(run_id, state)
+
+        async def _before_extra_request(is_write: bool) -> None:
+            wait = governor.wait_before_write if is_write else governor.wait_before_read
+            await _await_or_cancel(wait(on_cooldown=on_cooldown), cancel_event)
+            self._restore_phase_after_cooldown(state)
+
+        client.before_extra_request = _before_extra_request
 
     async def _call_read_with_backoff(
         self,
@@ -334,7 +422,7 @@ class UnsaveService:
             governor.wait_before_read(on_cooldown=on_cooldown),
             cancel_event,
         )
-        self._restore_phase_after_cooldown(run_id, state)
+        self._restore_phase_after_cooldown(state)
 
         attempt = 0
         while True:
@@ -346,40 +434,33 @@ class UnsaveService:
                 if not exc.retryable_read or attempt >= governor.config.max_429_read_retries:
                     raise
                 await _await_or_cancel(
-                    governor.wait_for_backoff(attempt, on_cooldown=on_cooldown),
+                    governor.wait_for_backoff(attempt, exc.reason, on_cooldown=on_cooldown),
                     cancel_event,
                 )
-                self._restore_phase_after_cooldown(run_id, state)
+                self._restore_phase_after_cooldown(state)
                 attempt += 1
 
     async def _unsave_item(
         self,
         run_id: str,
-        media_pk: str,
-        code: str,
-        kind: MediaKind,
-        url: str,
+        item: MediaItem | SavedItemRecord,
         client: InstagramClient,
         governor: RateGovernor,
         cancel_event: asyncio.Event,
         state: _RunProgressState,
     ) -> None:
         on_cooldown = self._make_cooldown_hook(run_id, state)
-        state.tracked_saved_pks.add(media_pk)
-        state.failed_pks.add(media_pk)
-        self._store.upsert_saved_item(
-            run_id,
-            SavedItemRecord(
-                media_pk=media_pk,
-                code=code,
-                kind=kind,
-                url=url,
-                initial_saved=True,
-                current_saved=True,
-                status=ItemStatus.DETECTED_NOT_ATTEMPTED,
-                error_reason=None,
-            ),
+        record = SavedItemRecord(
+            media_pk=item.media_pk,
+            code=item.code,
+            kind=item.kind,
+            url=item.url,
+            initial_saved=True,
+            current_saved=True,
+            status=ItemStatus.DETECTED_NOT_ATTEMPTED,
         )
+        state.tracked_saved_pks.add(item.media_pk)
+        self._store.upsert_saved_item(run_id, record)
 
         if cancel_event.is_set():
             raise _UserCancelledError()
@@ -388,73 +469,53 @@ class UnsaveService:
             governor.wait_before_write(on_cooldown=on_cooldown),
             cancel_event,
         )
-        self._restore_phase_after_cooldown(run_id, state)
+        self._restore_phase_after_cooldown(state)
 
         if cancel_event.is_set():
             raise _UserCancelledError()
 
         try:
-            await client.unsave_media(media_pk)
-        except InstagramSafetyAbort as exc:
+            await client.unsave_media(item.media_pk)
+        except _UserCancelledError:
+            raise
+        except Exception as exc:
+            reason = (
+                exc.reason
+                if isinstance(exc, InstagramSafetyAbort)
+                else f"Nieoczekiwany błąd podczas usuwania z zapisanych: {exc}"
+            )
+            state.failed_pks.add(item.media_pk)
             self._store.upsert_saved_item(
                 run_id,
-                SavedItemRecord(
-                    media_pk=media_pk,
-                    code=code,
-                    kind=kind,
-                    url=url,
-                    initial_saved=True,
-                    current_saved=True,
-                    status=ItemStatus.UNSAVE_FAILED,
-                    error_reason=exc.reason,
+                record.model_copy(
+                    update={"status": ItemStatus.UNSAVE_FAILED, "error_reason": reason}
                 ),
             )
             self._emit(
                 run_id,
                 event_type="item",
-                message=f"Nie udało się usunąć z zapisanych: {url}",
+                message=f"Nie udało się usunąć z zapisanych: {item.url}",
                 state=state,
             )
-            raise
-        except Exception as exc:
-            reason = f"Nieoczekiwany błąd podczas usuwania z zapisanych: {exc}"
-            self._store.upsert_saved_item(
-                run_id,
-                SavedItemRecord(
-                    media_pk=media_pk,
-                    code=code,
-                    kind=kind,
-                    url=url,
-                    initial_saved=True,
-                    current_saved=True,
-                    status=ItemStatus.UNSAVE_FAILED,
-                    error_reason=reason,
-                ),
-            )
+            if isinstance(exc, InstagramSafetyAbort):
+                raise
             raise InstagramSafetyAbort(
                 AbortCode.NETWORK_ERROR, reason, retryable_read=False
             ) from exc
 
-        state.failed_pks.discard(media_pk)
-        state.unsaved_pks.add(media_pk)
+        state.failed_pks.discard(item.media_pk)
+        state.unsaved_pks.add(item.media_pk)
         self._store.upsert_saved_item(
             run_id,
-            SavedItemRecord(
-                media_pk=media_pk,
-                code=code,
-                kind=kind,
-                url=url,
-                initial_saved=True,
-                current_saved=False,
-                status=ItemStatus.UNSAVED_UNVERIFIED,
-                error_reason=None,
+            record.model_copy(
+                update={"current_saved": False, "status": ItemStatus.UNSAVED_UNVERIFIED}
             ),
         )
-        self._notify_item_unsaved(state.viewer_user_id, media_pk)
+        self._notify_item_unsaved(state.viewer_user_id, item.media_pk)
         self._emit(
             run_id,
             event_type="item",
-            message=f"Usunięto z zapisanych: {url}",
+            message=f"Usunięto z zapisanych: {item.url}",
             state=state,
         )
 
@@ -585,29 +646,14 @@ class UnsaveService:
                         continue
 
                     await self._unsave_item(
-                        run_id,
-                        item.media_pk,
-                        item.code,
-                        item.kind,
-                        item.url,
-                        client,
-                        governor,
-                        cancel_event,
-                        state,
+                        run_id, item, client, governor, cancel_event, state
                     )
             finally:
                 if pending_seen:
                     self._store.record_seen_media_batch(run_id, pending_seen)
 
-            has_next = bool(
-                page.more_available
-                and page.next_max_id is not None
-                and page.next_max_id not in seen_cursors
-            )
-            if has_next:
-                cursor = page.next_max_id
-                assert cursor is not None
-                seen_cursors.add(cursor)
+            cursor = _next_cursor(page, seen_cursors)
+            if cursor is not None:
                 if is_reels:
                     self._store.update_progress(
                         run_id,
@@ -740,16 +786,8 @@ class UnsaveService:
                     state=state,
                 )
 
-                has_next = bool(
-                    page.more_available
-                    and page.next_max_id is not None
-                    and page.next_max_id not in seen_cursors
-                )
-                if has_next:
-                    cursor = page.next_max_id
-                    assert cursor is not None
-                    seen_cursors.add(cursor)
-                else:
+                cursor = _next_cursor(page, seen_cursors)
+                if cursor is None:
                     break
 
         existing_report = self._store.get_report(run_id)
@@ -760,72 +798,43 @@ class UnsaveService:
         }
 
         discrepancy_urls: list[str] = []
+        still_saved = {
+            "current_saved": True,
+            "status": ItemStatus.STILL_SAVED,
+            "error_reason": "Element nadal jest zapisany po weryfikacji read-only.",
+        }
+        verified = {
+            "current_saved": False,
+            "status": ItemStatus.UNSAVED_VERIFIED,
+            "error_reason": None,
+        }
 
         for item in existing_unsaved:
             if item.media_pk in still_saved_by_pk:
                 state.unsaved_pks.discard(item.media_pk)
                 state.failed_pks.add(item.media_pk)
                 self._store.upsert_saved_item(
-                    run_id,
-                    SavedItemRecord(
-                        media_pk=item.media_pk,
-                        code=item.code,
-                        kind=item.kind,
-                        url=item.url,
-                        initial_saved=item.initial_saved,
-                        current_saved=True,
-                        status=ItemStatus.STILL_SAVED,
-                        error_reason="Element nadal jest zapisany po weryfikacji read-only.",
-                    ),
+                    run_id, item.model_copy(update=still_saved)
                 )
                 discrepancy_urls.append(item.url)
-            else:
-                self._store.upsert_saved_item(
-                    run_id,
-                    SavedItemRecord(
-                        media_pk=item.media_pk,
-                        code=item.code,
-                        kind=item.kind,
-                        url=item.url,
-                        initial_saved=item.initial_saved,
-                        current_saved=False,
-                        status=ItemStatus.UNSAVED_VERIFIED,
-                        error_reason=None,
-                    ),
-                )
+            elif item.media_pk in seen_pks:
+                self._store.upsert_saved_item(run_id, item.model_copy(update=verified))
 
         for item in existing_remaining:
             if item.media_pk in still_saved_by_pk:
                 self._store.upsert_saved_item(
                     run_id,
-                    SavedItemRecord(
-                        media_pk=item.media_pk,
-                        code=item.code,
-                        kind=item.kind,
-                        url=item.url,
-                        initial_saved=item.initial_saved,
-                        current_saved=True,
-                        status=ItemStatus.STILL_SAVED,
-                        error_reason=item.error_reason
-                        or "Element nadal jest zapisany po weryfikacji read-only.",
+                    item.model_copy(
+                        update={
+                            **still_saved,
+                            "error_reason": item.error_reason or still_saved["error_reason"],
+                        }
                     ),
                 )
-            else:
+            elif item.media_pk in seen_pks:
                 state.failed_pks.discard(item.media_pk)
                 state.unsaved_pks.add(item.media_pk)
-                self._store.upsert_saved_item(
-                    run_id,
-                    SavedItemRecord(
-                        media_pk=item.media_pk,
-                        code=item.code,
-                        kind=item.kind,
-                        url=item.url,
-                        initial_saved=item.initial_saved,
-                        current_saved=False,
-                        status=ItemStatus.UNSAVED_VERIFIED,
-                        error_reason=None,
-                    ),
-                )
+                self._store.upsert_saved_item(run_id, item.model_copy(update=verified))
                 self._notify_item_unsaved(state.viewer_user_id, item.media_pk)
 
         for pk, media in still_saved_by_pk.items():
@@ -873,9 +882,13 @@ class UnsaveService:
         self,
         run_id: str,
         exc: BaseException,
+        state: _RunProgressState,
         *,
         resumable: bool,
     ) -> None:
+        self._notify_account_alarm(state.viewer_user_id, exc)
+        if isinstance(exc, InstagramSafetyAbort) and exc.code not in _RESUMABLE_ABORT_CODES:
+            resumable = False
         if isinstance(exc, _UserCancelledError):
             verification_status = VerificationStatus.SKIPPED_ABORT
             abort_code = AbortCode.USER_CANCELLED
@@ -984,6 +997,7 @@ class UnsaveService:
         if self._active_run_id == run_id:
             self._active_run_id = None
             self._active_task = None
+            self._last_event = None
         self._cancel_events.pop(run_id, None)
         self._tasks.pop(run_id, None)
 
@@ -994,10 +1008,11 @@ class UnsaveService:
         client = self._client_factory(session)
         governor = self._governor_factory(checkpoint.safety_preset)
         cancel_event = self._cancel_events[run_id]
-        viewer_user_id = str(session.cookies.get("ds_user_id") or "").strip()
+        viewer_user_id = _viewer_user_id(session)
         state = self._init_state_from_report(
             run_id, RunPhase.INITIALIZING, viewer_user_id=viewer_user_id
         )
+        self._limit_extra_requests(run_id, client, governor, cancel_event, state)
 
         try:
             self._emit(
@@ -1033,15 +1048,7 @@ class UnsaveService:
                     if cancel_event.is_set():
                         raise _UserCancelledError()
                     await self._unsave_item(
-                        run_id,
-                        pending_item.media_pk,
-                        pending_item.code,
-                        pending_item.kind,
-                        pending_item.url,
-                        client,
-                        governor,
-                        cancel_event,
-                        state,
+                        run_id, pending_item, client, governor, cancel_event, state
                     )
 
             seen_pks = self._store.get_seen_pks(run_id)
@@ -1083,7 +1090,7 @@ class UnsaveService:
                         state,
                     )
                 except (_UserCancelledError, InstagramSafetyAbort, Exception) as exc:
-                    self._finalize_verification_error(run_id, exc, resumable=False)
+                    self._finalize_verification_error(run_id, exc, state, resumable=False)
                     return
 
                 final_status = self._derive_final_status(
@@ -1130,6 +1137,7 @@ class UnsaveService:
                 resumable=True,
             )
         except InstagramSafetyAbort as exc:
+            self._notify_account_alarm(viewer_user_id, exc)
             self._finalize_scan_abort(
                 run_id,
                 checkpoint,
@@ -1164,10 +1172,11 @@ class UnsaveService:
         client = self._client_factory(session)
         governor = self._governor_factory(checkpoint.safety_preset)
         cancel_event = self._cancel_events[run_id]
-        viewer_user_id = str(session.cookies.get("ds_user_id") or "").strip()
+        viewer_user_id = _viewer_user_id(session)
         state = self._init_state_from_report(
             run_id, RunPhase.VERIFYING, viewer_user_id=viewer_user_id
         )
+        self._limit_extra_requests(run_id, client, governor, cancel_event, state)
 
         try:
             target_user_id = await self._resolve_target_user_id(
@@ -1203,7 +1212,7 @@ class UnsaveService:
             )
         except (_UserCancelledError, InstagramSafetyAbort, Exception) as exc:
             self._finalize_verification_error(
-                run_id, exc, resumable=preserve_resumable
+                run_id, exc, state, resumable=preserve_resumable
             )
         finally:
             try:

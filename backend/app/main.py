@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -48,8 +49,18 @@ def _default_client_factory(session: SessionCookies) -> InstagramClient:
     return InstagramClient(session)
 
 
-def _default_governor_factory(preset: SafetyPresetName) -> RateGovernor:
-    return RateGovernor(SAFETY_PRESETS[preset])
+def _default_governor_factory(store: RunStore) -> Callable[[SafetyPresetName], RateGovernor]:
+    """Hourly limits protect the account, so each run continues the count kept in SQLite."""
+
+    def _factory(preset: SafetyPresetName) -> RateGovernor:
+        return RateGovernor(
+            SAFETY_PRESETS[preset],
+            clock=time.time,  # the stored times must still mean something after a restart
+            history=store.get_scan_request_times(time.time()),
+            on_request=store.record_scan_request,
+        )
+
+    return _factory
 
 
 def create_app(
@@ -72,13 +83,13 @@ def create_app(
     resolved_cookie_extractor = cookie_extractor or extract_instagram_cookies
     resolved_profile_lister = profile_lister or list_firefox_profiles
     resolved_client_factory = client_factory or _default_client_factory
-    resolved_governor_factory = governor_factory or _default_governor_factory
     resolved_dist = (
         Path(frontend_dist_dir) if frontend_dist_dir is not None else get_frontend_dist_dir()
     )
 
     store = RunStore(resolved_db)
     store.recover_interrupted_runs()
+    resolved_governor_factory = governor_factory or _default_governor_factory(store)
     update_apply_lock = asyncio.Lock()
     saved_index_holder: list[SavedIndexService] = []
 
@@ -86,11 +97,16 @@ def create_app(
         if saved_index_holder:
             saved_index_holder[0].record_item_unsaved(viewer_user_id, media_pk)
 
+    def _on_account_alarm(viewer_user_id: str, reason: str) -> None:
+        if saved_index_holder:
+            saved_index_holder[0].record_safety_cooldown(viewer_user_id, reason)
+
     service = UnsaveService(
         store=store,
         client_factory=resolved_client_factory,
         governor_factory=resolved_governor_factory,
         on_item_unsaved=_on_item_unsaved,
+        on_account_alarm=_on_account_alarm,
     )
 
     @asynccontextmanager

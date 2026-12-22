@@ -156,7 +156,6 @@ def test_env_overrides_db_path_and_github_repo(monkeypatch, tmp_path: Path) -> N
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
     assert runtime_paths.get_default_db_path() == custom_db
 
-    # Whitespace-only repo override falls back to default
     monkeypatch.setenv("IG_UNSAVE_GITHUB_REPO", "   ")
     assert runtime_paths.get_github_repo() == "Merziv/instagram-unsave"
 
@@ -219,20 +218,17 @@ def test_app_info_heartbeat_and_shutdown_endpoints(monkeypatch, tmp_path: Path) 
             "can_self_update": True,
         }
 
-        # Frozen on non-Windows disables self-update
         monkeypatch.setattr(sys, "platform", "linux")
         frozen_linux = client.get("/api/app/info")
         assert frozen_linux.status_code == 200
         assert frozen_linux.json()["is_frozen"] is True
         assert frozen_linux.json()["can_self_update"] is False
 
-        # Heartbeat invokes callback
         hb_resp = client.post("/api/app/heartbeat")
         assert hb_resp.status_code == 200
         assert hb_resp.json() == {"ok": True}
         assert len(heartbeats) == 1
 
-        # Shutdown invokes callback when no scan is active
         sd_resp = client.post("/api/app/shutdown", json={"force": False})
         assert sd_resp.status_code == 200
         assert sd_resp.json() == {"shutting_down": True}
@@ -278,19 +274,16 @@ def test_shutdown_returns_409_while_scan_is_active_unless_forced(tmp_path: Path)
         assert created.status_code == 201
         run_id = created.json()["run_id"]
 
-        # Default (force=False) is rejected with 409 while scan is active
         blocked_default = client.post("/api/app/shutdown")
         assert blocked_default.status_code == 409
         assert shutdowns == []
         assert app.state.service.has_active_run() is True
 
-        # Explicit force=False is rejected with 409 while scan is active
         blocked_explicit = client.post("/api/app/shutdown", json={"force": False})
         assert blocked_explicit.status_code == 409
         assert shutdowns == []
         assert app.state.service.has_active_run() is True
 
-        # force=True succeeds with 200, stops the active scan, and invokes shutdown callback
         forced = client.post("/api/app/shutdown", json={"force": True})
         assert forced.status_code == 200
         assert forced.json() == {"shutting_down": True}
@@ -343,7 +336,6 @@ def test_shutdown_returns_409_while_scan_is_active_unless_forced(tmp_path: Path)
         assert dev_app.state.service.has_active_run() is True
         assert dev_client.get(f"/api/runs/{dev_run_id}").json()["status"] == "running"
 
-        # Cleanly cancel via request_stop_active() (also verifies lifespan/service direct stop)
         assert dev_app.state.service.request_stop_active() is True
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and dev_app.state.service.has_active_run():
