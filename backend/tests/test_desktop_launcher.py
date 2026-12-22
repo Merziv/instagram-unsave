@@ -1,5 +1,3 @@
-"""Tests for the single-file desktop launcher and window-close shutdown lifecycle."""
-
 from __future__ import annotations
 
 import asyncio
@@ -20,8 +18,6 @@ from backend.app.version import APP_VERSION
 
 
 class _FakeBrowserProcess:
-    """In-memory stand-in for subprocess.Popen that never launches a real browser."""
-
     def __init__(self, *, exit_immediately: bool = False, exit_code: int = 0) -> None:
         self._lock = threading.Lock()
         self._returncode: int | None = exit_code if exit_immediately else None
@@ -91,7 +87,7 @@ def test_smoke_check_boots_real_app_verifies_spa_and_api_and_exits_zero(
 ) -> None:
     import desktop_launcher
 
-    # Ensure smoke check uses its own isolated temp DB and never requires prebuilt frontend/dist.
+    # The smoke check must use its own temporary database.
     unused_db = tmp_path / "should_not_be_used.db"
     monkeypatch.setenv("IG_UNSAVE_DB_PATH", str(unused_db))
     monkeypatch.setenv("IG_UNSAVE_FRONTEND_DIST", str(_make_fake_frontend_dist(tmp_path)))
@@ -202,12 +198,11 @@ def test_compute_centered_window_position_handles_offsets_small_screens_and_none
         500,
         200,
     )
-    # Screen smaller than default window clamps cleanly to work-area origin
+    # On a screen smaller than the window it starts in the corner
     assert desktop_launcher.compute_centered_window_position(980, 680, (10, 20, 800, 600)) == (
         10,
         20,
     )
-    # Missing or invalid work area omits explicit positioning
     assert desktop_launcher.compute_centered_window_position(980, 680, None) is None
     assert desktop_launcher.compute_centered_window_position(980, 680, (0, 0, 0, 1000)) is None
 
@@ -320,7 +315,7 @@ def test_early_browser_exit_falls_back_to_heartbeat_watchdog_instead_of_killing_
     assert exit_code == 0
     assert fallback_calls == []
     assert len(heartbeats_sent) == 4
-    # Must stay alive through all 4 heartbeats plus stale timeout rather than dying on early exit.
+    # 4 heartbeats and the stale timeout.
     assert total_elapsed >= 0.85
     assert not profile_holder[0].exists()
     _assert_server_unreachable(url_holder[0])
@@ -529,7 +524,7 @@ def test_find_app_mode_browser_prefers_edge_then_chrome_then_brave(
     edge_exe.write_bytes(b"")
     assert desktop_launcher.find_app_mode_browser() == edge_exe
 
-    # Also verify shutil.which fallback when standard paths are absent.
+    # Without the standard paths the browser is found on PATH.
     edge_exe.unlink()
     chrome_exe.unlink()
     brave_exe.unlink()

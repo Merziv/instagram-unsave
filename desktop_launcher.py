@@ -1,5 +1,3 @@
-"""Single-file desktop launcher for Instagram Saved-Posts Unsave App."""
-
 from __future__ import annotations
 
 import argparse
@@ -99,7 +97,6 @@ def compute_centered_window_position(
     window_height: int,
     work_area: tuple[int, int, int, int] | None,
 ) -> tuple[int, int] | None:
-    """Compute top-left (x, y) coordinates that center a window within *work_area*."""
     if work_area is None:
         return None
     left, top, area_width, area_height = work_area
@@ -173,14 +170,12 @@ def _build_uvicorn_config(app: Any, *, host: str, port: int) -> uvicorn.Config:
 
 
 def find_free_port(host: str = "127.0.0.1") -> int:
-    """Bind an ephemeral TCP socket on *host* and return the allocated free port."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
 
 
 def find_app_mode_browser() -> Path | None:
-    """Locate a Chromium-based browser supporting --app mode (Edge -> Chrome -> Brave)."""
     for env_candidates, which_names in _BROWSER_SPECS:
         seen: set[Path] = set()
         for env_var, rel_path in env_candidates:
@@ -207,7 +202,6 @@ def find_app_mode_browser() -> Path | None:
 
 
 def _default_process_spawner(cmd: list[str]) -> subprocess.Popen[bytes]:
-    """Launch a browser process safely even under PyInstaller --noconsole."""
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -226,7 +220,6 @@ def _wait_for_server_ready(
     server_thread: threading.Thread | None = None,
     require_thread_alive: bool = True,
 ) -> bool:
-    """Poll GET /api/app/info until HTTP 200 or timeout/shutdown."""
     deadline = time.monotonic() + timeout_s
     info_url = f"{base_url}/api/app/info"
     with httpx.Client(timeout=1.0, trust_env=False) as client:
@@ -250,7 +243,6 @@ def _wait_for_server_ready(
 
 
 def _terminate_process_nonblocking(proc: Any) -> None:
-    """Send terminate to *proc* if still alive without blocking the caller."""
     if proc is None:
         return
     try:
@@ -261,7 +253,6 @@ def _terminate_process_nonblocking(proc: Any) -> None:
 
 
 def _terminate_process(proc: Any, *, wait_timeout_s: float = 3.0) -> None:
-    """Cleanly terminate *proc* if still alive, falling back to kill if needed."""
     if proc is None:
         return
     try:
@@ -284,7 +275,7 @@ def _terminate_process(proc: Any, *, wait_timeout_s: float = 3.0) -> None:
 
 
 def _cleanup_temp_dir(tmp_dir: Path | None) -> None:
-    """Remove a temporary directory, tolerating brief Windows handle release delays."""
+    """Remove a directory. Windows can hold its files for a moment, so it is tried 5 times."""
     if tmp_dir is None or not tmp_dir.exists():
         return
     for attempt in range(5):
@@ -296,7 +287,7 @@ def _cleanup_temp_dir(tmp_dir: Path | None) -> None:
 
 
 def run_smoke_check() -> int:
-    """Boot the real app on a temp DB + ephemeral port, verify SPA and API, and exit cleanly."""
+    """Start the app on a temporary database and port, and check its page and API."""
     tmp_dir = Path(tempfile.mkdtemp(prefix="ig_unsave_smoke_"))
     server: uvicorn.Server | None = None
     server_thread: threading.Thread | None = None
@@ -378,7 +369,6 @@ def launch_desktop_app(
     heartbeat_stale_s: float = 75.0,  # browsers may run a hidden tab's timers once a minute
     poll_interval_s: float = 0.25,
 ) -> int:
-    """Start the embedded backend, open a dedicated desktop window, and shut down on close."""
     # Before create_app: it marks every 'running' scan in the DB as interrupted.
     instance_lock = _acquire_instance_lock(get_default_db_path())
     if instance_lock is None:
@@ -525,8 +515,6 @@ def launch_desktop_app(
 
 
 class _NoConsoleSafeArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser that does not crash if stdout/stderr is None under --noconsole."""
-
     def _print_message(self, message: str, file: Any = None) -> None:
         if message:
             target = file if file is not None else sys.stderr
@@ -534,10 +522,8 @@ class _NoConsoleSafeArgumentParser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for the desktop launcher."""
     parser = _NoConsoleSafeArgumentParser(
         prog="InstagramUnsave",
-        description="Launch Instagram Saved-Posts Unsave desktop application.",
     )
     parser.add_argument(
         "--smoke-check",

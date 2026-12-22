@@ -319,7 +319,7 @@ async def test_partial_success_on_mid_run_rate_limit_and_resumes_from_checkpoint
     assert final_report.abort_code is None
     assert final_report.abort_reason is None
     assert final_report.resumable is False
-    # Item 1 was already unsaved before resume and must never be unsaved twice
+    # Item 1 was unsaved before the resume.
     assert client.unsave_calls.count("1") == 1
 
 
@@ -378,13 +378,13 @@ async def test_deduplicates_shared_reel_and_flags_silent_unsave_failure_during_v
     run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=True)
     report = await service.wait_for_run(run_id)
 
-    # Shared reel appeared in both feeds, yet unsave_media was called once
+    # The reel was in both feeds.
     assert client.unsave_calls.count("pk_shared") == 1
     assert client.unsave_calls.count("pk_ok") == 1
     assert report.scanned_posts == 1
     assert report.scanned_reels == 1
 
-    # Verification detected pk_shared remained saved -> moved to red, downgraded status
+    # The check found pk_shared still saved.
     assert report.status == RunStatus.PARTIAL_SUCCESS
     assert report.phase == RunPhase.COMPLETED
     assert [i.media_pk for i in report.unsaved_items] == ["pk_ok"]
@@ -407,7 +407,7 @@ async def test_repeated_pagination_cursor_aborts_without_infinite_loop(tmp_path:
         },
         post_next={
             None: ("same_cursor", True),
-            "same_cursor": ("same_cursor", True),  # stuck cursor!
+            "same_cursor": ("same_cursor", True),  # the cursor does not move
         },
         reel_pages={None: []},
     )
@@ -623,7 +623,7 @@ async def test_resolves_reels_only_unknown_saved_flag_while_skipping_shared_reel
     assert report.initial_saved == CountBreakdown(total=2, posts=0, reels=2)
     assert report.current_saved == CountBreakdown(total=0, posts=0, reels=0)
     assert set(client.unsave_calls) == {"pk_shared", "pk_only"}
-    # Shared reel already scanned in posts pass must NEVER trigger a redundant detail lookup!
+    # The posts pass already had the shared reel, so only RONLY needs a lookup.
     assert detail_lookups == ["RONLY", "RONLY"]  # once in Pass 1, once in Pass 2 read-only verification
 
 
@@ -1069,7 +1069,7 @@ async def test_live_error_counter_skips_items_that_are_only_waiting(tmp_path: Pa
     run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE)
     events = [ev async for ev in service.subscribe(run_id)]
 
-    # "bad" waits through the pause after the first write; only its real failure is an error.
+    # The pause before "bad" is no error, only its failure is.
     assert [ev.failed_count for ev in events if ev.event_type == "cooldown"] == [0]
     assert [ev.failed_count for ev in events if ev.event_type == "item"] == [0, 1]
 

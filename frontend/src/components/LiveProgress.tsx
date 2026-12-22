@@ -104,7 +104,7 @@ export function LiveProgress({
           disabled={stopping}
           onClick={onStop}
         >
-          {stopping ? "Zatrzymywanie..." : "Zatrzymaj bezpiecznie"}
+          {stopping ? "Zatrzymywanie..." : "Zatrzymaj"}
         </button>
       </div>
 

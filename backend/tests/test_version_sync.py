@@ -1,5 +1,3 @@
-"""Tests ensuring application version strings stay synchronized across backend, package metadata, and frontend."""
-
 from __future__ import annotations
 
 import json

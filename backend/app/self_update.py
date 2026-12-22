@@ -1,4 +1,4 @@
-"""Rollback-safe atomic Windows self-updater script builder and launcher."""
+"""Replaces the running .exe on Windows with a PowerShell script that can roll back."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ _PYINSTALLER_ENV_VARS_TO_CLEAR = (
 
 
 def _escape_ps_single_quoted(value: str) -> str:
-    """Validate and escape all PowerShell 5.1 single-quote characters in a literal."""
     if not value or any(ch in value for ch in ("\r", "\n", "\x00")):
         raise ValueError(f"Nieprawidłowa ścieżka dla skryptu aktualizacji: {value!r}")
     escaped = value
@@ -44,7 +43,6 @@ def _build_sanitized_env() -> dict[str, str]:
 
 
 def _get_windows_process_image_path(pid: int) -> Path | None:
-    """Return the full executable path for *pid* on Windows, or None if unavailable."""
     if sys.platform != "win32" or pid <= 0:
         return None
     try:
@@ -98,7 +96,6 @@ def build_windows_swap_script(
     log_path: Path | None = None,
     extra_wait_pids: Sequence[int] = (),
 ) -> str:
-    """Build a PowerShell 5.1 script that waits for PID exit and atomically swaps the executable."""
     if isinstance(current_pid, bool) or not isinstance(current_pid, int) or current_pid <= 0:
         raise ValueError(f"Nieprawidłowy identyfikator procesu (PID): {current_pid!r}")
 
@@ -252,7 +249,6 @@ def stage_windows_self_update(
     relaunch: bool = True,
     spawn_fn: Callable[[list[str]], Any] | None = None,
 ) -> Path:
-    """Write apply_update.ps1 into updates_dir and launch it as a detached process."""
     pid = os.getpid() if current_pid is None else current_pid
     resolved_extra_pids: list[int] = list(extra_wait_pids) if extra_wait_pids is not None else []
     if current_pid is None and extra_wait_pids is None:

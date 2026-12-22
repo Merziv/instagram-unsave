@@ -1,5 +1,3 @@
-"""Generate custom multi-resolution app icons (.ico, .png, .svg) with zero external dependencies."""
-
 from __future__ import annotations
 
 import math

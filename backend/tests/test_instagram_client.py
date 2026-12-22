@@ -1,5 +1,3 @@
-"""Tests for the Firefox-impersonated Instagram Polaris GraphQL client."""
-
 from __future__ import annotations
 
 import json
@@ -633,7 +631,7 @@ async def test_home_cdn_cache_does_not_block_profile_page_relay_op_discovery() -
         await c1.verify_session()
 
         # Step 2: Scan client opens /{username}/ containing home_only.js + profile_ops.js.
-        # Must skip already-scanned home_only.js and fetch profile_ops.js to discover profile ops!
+        # Only profile_ops.js is new, so only that file is fetched.
         t2 = MockTransport(
             [
                 profile_html,

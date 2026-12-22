@@ -1,5 +1,3 @@
-"""Rate-limit governor, periodic cooldown scheduler, and Instagram block signal classifier."""
-
 from __future__ import annotations
 
 import asyncio
@@ -25,7 +23,6 @@ async def await_or_cancel(
     *,
     extra_cancel_check: Callable[[], bool] | None = None,
 ) -> T:
-    """Await *coro* while racing *cancel_event*; cleanly close/cancel *coro* on abort."""
     if cancel_event.is_set() or (
         extra_cancel_check is not None and extra_cancel_check()
     ):
@@ -94,8 +91,6 @@ SAFETY_PRESETS: dict[SafetyPresetName, SafetyConfig] = {
 
 
 class InstagramSafetyAbort(Exception):
-    """Raised when Instagram returns an auth, safety, or rate-limit signal."""
-
     def __init__(
         self,
         code: AbortCode,
@@ -114,7 +109,6 @@ def classify_response_error(
     content_type: str,
     location_header: str | None = None,
 ) -> InstagramSafetyAbort | None:
-    """Classify an Instagram HTTP response into a safety abort or None if OK."""
     if 300 <= status_code < 400:
         location = (location_header or "").lower()
         path = urlsplit(location).path
@@ -194,28 +188,28 @@ def classify_response_error(
     if "checkpoint_required" in combined or bool(body.get("checkpoint_url")):
         return InstagramSafetyAbort(
             AbortCode.CHECKPOINT_REQUIRED,
-            "Instagram wymaga potwierdzenia konta (checkpoint_required). Przerwano natychmiast dla bezpieczeństwa konta.",
+            "Instagram wymaga potwierdzenia konta (checkpoint_required).",
             retryable_read=False,
         )
 
     if "challenge_required" in combined or bool(body.get("challenge")):
         return InstagramSafetyAbort(
             AbortCode.CHALLENGE_REQUIRED,
-            "Instagram wymaga dodatkowej weryfikacji (challenge_required). Przerwano natychmiast dla bezpieczeństwa konta.",
+            "Instagram wymaga dodatkowej weryfikacji (challenge_required).",
             retryable_read=False,
         )
 
     if "sentry_block" in combined or body.get("sentry_block") is True:
         return InstagramSafetyAbort(
             AbortCode.SENTRY_BLOCK,
-            "Instagram aktywował blokadę ochronną (sentry_block). Przerwano natychmiast dla bezpieczeństwa konta.",
+            "Instagram aktywował blokadę ochronną (sentry_block).",
             retryable_read=False,
         )
 
     if "feedback_required" in combined or bool(body.get("feedback_required")):
         return InstagramSafetyAbort(
             AbortCode.FEEDBACK_REQUIRED,
-            "Instagram tymczasowo zablokował wykonywanie akcji (feedback_required). Przerwano natychmiast dla bezpieczeństwa konta.",
+            "Instagram tymczasowo zablokował wykonywanie akcji (feedback_required).",
             retryable_read=False,
         )
 
@@ -277,8 +271,6 @@ def classify_response_error(
 
 
 class RateGovernor:
-    """Enforces randomized delays, periodic cooldown breaks, and hourly sliding budgets."""
-
     def __init__(
         self,
         config: SafetyConfig,
@@ -379,7 +371,7 @@ class RateGovernor:
             if on_cooldown is not None:
                 await on_cooldown(
                     cooldown,
-                    f"Przerwa bezpieczeństwa (ochrona przed rate limit) po {self._read_count} stronach ({cooldown:.0f} s)...",
+                    f"Przerwa bezpieczeństwa po {self._read_count} stronach ({cooldown:.0f} s)...",
                 )
             await self._sleep_fn(cooldown)
             slept += cooldown
@@ -407,7 +399,7 @@ class RateGovernor:
             if on_cooldown is not None:
                 await on_cooldown(
                     cooldown,
-                    f"Przerwa bezpieczeństwa (ochrona przed rate limit) po {self._write_count} operacjach odzapisu ({cooldown:.0f} s)...",
+                    f"Przerwa bezpieczeństwa po {self._write_count} operacjach odzapisu ({cooldown:.0f} s)...",
                 )
             await self._sleep_fn(cooldown)
             slept += cooldown

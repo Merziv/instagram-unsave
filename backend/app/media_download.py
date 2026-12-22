@@ -1,5 +1,3 @@
-"""Save the photos and videos of a post to the user's Downloads folder."""
-
 from __future__ import annotations
 
 import re
@@ -22,11 +20,11 @@ _IMAGE_SUFFIXES = {
 
 
 class LinkExpiredError(Exception):
-    """The scan has no working link to the file any more."""
+    pass
 
 
 class DownloadError(Exception):
-    """The image server did not send the file."""
+    pass
 
 
 def _files_of(

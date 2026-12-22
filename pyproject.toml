@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "instagram-unsave-app"
 version = "0.1.0"
-description = "Local fullstack application to scan and unsave Instagram posts and reels using an active Firefox session"
+description = "Removes the posts of a chosen Instagram profile from your saved posts"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

@@ -306,7 +306,7 @@ describe("App", () => {
         event_type: "cooldown",
         phase: "cooldown",
         status: "running",
-        message: "Przerwa bezpieczeństwa (ochrona przed rate limit)...",
+        message: "Przerwa bezpieczeństwa po 15 stronach (30 s)...",
         scanned_posts: 66,
         scanned_reels: 0,
         detected_saved: 2,
@@ -320,7 +320,7 @@ describe("App", () => {
     const cooldownBanner = screen.getByTestId("cooldown-banner");
     expect(within(cooldownBanner).getByText(/28\s*s/i)).toBeInTheDocument();
     expect(
-      within(cooldownBanner).getByText(/ochrona przed rate limit/i)
+      within(cooldownBanner).getByText(/po 15 stronach/)
     ).toBeInTheDocument();
 
     const finalReport = makeSuccessReport();
@@ -488,7 +488,7 @@ describe("App", () => {
       expect(mockedApi.resumeRun).toHaveBeenCalledWith("run-prev", "default-release", null);
     });
 
-    const stopBtn = await screen.findByRole("button", { name: /Zatrzymaj bezpiecznie/i });
+    const stopBtn = await screen.findByRole("button", { name: /^Zatrzymaj$/ });
     expect(screen.queryByRole("button", { name: /Usuń z historii/ })).not.toBeInTheDocument();
     await user.click(stopBtn);
     await waitFor(() => {
@@ -541,7 +541,7 @@ describe("App", () => {
       expect(await screen.findByTestId("app-version-badge")).toHaveTextContent("v0.1.0");
       expect(await screen.findByText(/Dostępna nowa wersja v0\.2\.0/i)).toBeInTheDocument();
 
-      // Never auto-applies update without explicit user click
+      // The update waits for a click.
       expect(mockedApi.applyUpdate).not.toHaveBeenCalled();
 
       expect(mockedApi.sendHeartbeat).toHaveBeenCalledTimes(1);
@@ -600,7 +600,7 @@ describe("App", () => {
 
     render(<App />);
 
-    // Background startup check stays quiet when offline (no unasked error banner)
+    // No error banner at startup when offline.
     const profileSelect = await screen.findByLabelText(/Profil Firefox/i);
     expect(profileSelect).toHaveValue("default-release");
     expect(
@@ -825,7 +825,7 @@ describe("App", () => {
     await waitFor(() => {
       expect(callOrder).toEqual(["getSavedIndex"]);
     });
-    // Must not start tick before initial getSavedIndex resolves.
+    // The tick waits for getSavedIndex.
     expect(mockedApi.triggerSavedIndexTick).not.toHaveBeenCalled();
 
     act(() => {
@@ -853,7 +853,7 @@ describe("App", () => {
       expect(callOrder).toEqual(["getSavedIndex", "triggerSavedIndexTick"]);
     });
 
-    // Cross-account summary from tick must be ignored; own_author stays visible.
+    // The summary of another account is ignored.
     expect(screen.getByRole("button", { name: /@own_author/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /@leaked_author/i })).not.toBeInTheDocument();
   });

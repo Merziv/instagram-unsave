@@ -77,7 +77,7 @@ export function TopAuthorsPanel({
           <label
             className="checkbox-row top-authors-toggle"
             htmlFor="saved-index-auto-toggle"
-            title="Automatycznie dociąga małe, bezpieczne paczki zapisanych na starcie i rzadko w tle (maks. 30 żądań/24 h)"
+            title="Czyta listę zapisanych w tle, najwyżej 30 zapytań na 24 h"
           >
             <input
               id="saved-index-auto-toggle"
@@ -105,7 +105,7 @@ export function TopAuthorsPanel({
                 type="button"
                 className="author-chip"
                 disabled={disabled}
-                title={`${author.posts} postów, ${author.reels} rolek — kliknij, aby wstawić w Konto docelowe`}
+                title={`${author.posts} postów, ${author.reels} rolek`}
                 onClick={() => onSelectAuthor(author.username)}
               >
                 <span className="author-chip-name">@{author.username}</span>
@@ -117,15 +117,12 @@ export function TopAuthorsPanel({
           ))}
         </ul>
       ) : (
-        <p className="top-authors-empty">
-          {summary.running
-            ? "Trwa indeksowanie najnowszych zapisanych postów w tle..."
-            : readButEmpty
-              ? "Instagram nie podał żadnych zapisanych postów na tym koncie."
-              : summary.auto_enabled
-                ? "Indeks zbierze pierwszą bezpieczną paczkę automatycznie po weryfikacji sesji."
-                : "Lokalny indeks jest pusty (auto-indeks wyłączony)."}
-        </p>
+        readButEmpty &&
+        !summary.running && (
+          <p className="top-authors-empty">
+            Instagram nie podał żadnych zapisanych postów na tym koncie.
+          </p>
+        )
       )}
     </section>
   );

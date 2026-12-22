@@ -1,5 +1,3 @@
-"""Application identity, version metadata, and GitHub release constants."""
-
 from __future__ import annotations
 
 APP_NAME = "InstagramUnsave"

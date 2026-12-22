@@ -1,5 +1,3 @@
-"""Two-phase Instagram unsave and read-only verification orchestrator."""
-
 from __future__ import annotations
 
 import asyncio
@@ -65,23 +63,23 @@ _VERIFIED_UPDATE = {
 
 
 class ActiveRunConflictError(Exception):
-    """Raised when attempting to start/resume/verify while another run is active."""
+    pass
 
 
 class RunNotResumableError(Exception):
-    """Raised when attempting to resume a completed or safety-blocked run."""
+    pass
 
 
 class RunAccountMismatchError(Exception):
-    """Raised when a run is resumed or verified with a different Instagram account."""
+    pass
 
 
 class HourlyLimitError(Exception):
-    """Raised when a single request would have to wait for the hourly limit."""
+    pass
 
 
 class _UserCancelledError(Exception):
-    """Internal sentinel raised when the user requests safe stop."""
+    pass
 
 
 @dataclass
@@ -122,8 +120,6 @@ async def _await_or_cancel(coro: Awaitable[T], cancel_event: asyncio.Event) -> T
 
 
 class UnsaveService:
-    """Coordinates scanning, immediate unsaving, read-only verification, resume, and SSE events."""
-
     def __init__(
         self,
         store: RunStore,
@@ -150,7 +146,6 @@ class UnsaveService:
         return self._active_task is not None and not self._active_task.done()
 
     def has_open_stream(self) -> bool:
-        """True while a page is connected to the live events of a run."""
         return bool(self._subscribers)
 
     def _ensure_no_active_run(self) -> None:
@@ -207,7 +202,6 @@ class UnsaveService:
     def start_unsave_selected(
         self, run_id: str, media_pks: Sequence[str], session: SessionCookies
     ) -> str:
-        """Unsave only the given items of a finished review scan."""
         self._ensure_no_active_run()
         report = self._store.get_report(run_id)
         if report is None:
@@ -282,7 +276,6 @@ class UnsaveService:
         )
 
     async def estimate_unsave_seconds(self, run_id: str, count: int) -> float:
-        """Return how long it would take to unsave (and check) this many items of a run."""
         checkpoint = self._store.get_checkpoint(run_id)
         return await self._governor_factory(checkpoint.safety_preset).estimate_seconds(
             writes=count, reads=count if checkpoint.verify_after else 0
@@ -914,7 +907,6 @@ class UnsaveService:
         cancel_event: asyncio.Event,
         state: _RunProgressState,
     ) -> VerificationReport:
-        """Read-only re-scan of posts and reels. Never issues unsave_media calls."""
         if self._store.get_checkpoint(run_id).review:
             return await self._verify_unsaved_items(run_id, client, governor, cancel_event, state)
 
@@ -1212,7 +1204,7 @@ class UnsaveService:
             self._emit(
                 run_id,
                 event_type="progress",
-                message=f"Inicjalizacja skanowania profilu @{checkpoint.target_username}...",
+                message=f"Skanowanie profilu @{checkpoint.target_username}...",
                 state=state,
             )
             target_user_id = await self._resolve_target_user_id(
@@ -1341,7 +1333,7 @@ class UnsaveService:
                 checkpoint,
                 state,
                 abort_code=AbortCode.USER_CANCELLED,
-                reason="Operacja została bezpiecznie zatrzymana przez użytkownika.",
+                reason="Operacja zatrzymana przez użytkownika.",
                 resumable=True,
             )
         except InstagramSafetyAbort as exc:

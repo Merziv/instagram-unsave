@@ -71,7 +71,7 @@ describe("TopAuthorsPanel", () => {
     expect(screen.getByText(/1,1%/)).toBeInTheDocument();
     expect(screen.getByText(/6\/30/)).toBeInTheDocument();
 
-    // No manual fetch button per user requirement
+    // The index has no manual fetch.
     expect(
       screen.queryByRole("button", { name: /Dociągnij/i })
     ).not.toBeInTheDocument();

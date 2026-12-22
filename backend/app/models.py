@@ -1,5 +1,3 @@
-"""Shared Pydantic v2 domain models and enums for the Instagram Unsave backend."""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone

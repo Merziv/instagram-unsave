@@ -48,7 +48,7 @@ async function parseErrorDetail(response: Response): Promise<string> {
       }
     }
   } catch {
-    // Response was not JSON; fall through to text/fallback.
+    // Not JSON, so the fallback text is used.
   }
   return fallback;
 }

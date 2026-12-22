@@ -1,5 +1,3 @@
-"""Saving the photos and videos of picked posts, against a real local HTTP server."""
-
 from __future__ import annotations
 
 import asyncio

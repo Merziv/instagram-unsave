@@ -17,25 +17,25 @@ try {
         }
     }
 
-    Write-Host "[1/6] Running backend test suite (pytest)..."
+    Write-Host "[1/6] Backend tests"
     & $PytestExe -v
     if ($LASTEXITCODE -ne 0) {
         throw "Backend tests failed with exit code $LASTEXITCODE."
     }
 
-    Write-Host "[2/6] Running frontend test suite (Vitest)..."
+    Write-Host "[2/6] Frontend tests"
     & npm --prefix frontend test
     if ($LASTEXITCODE -ne 0) {
         throw "Frontend tests failed with exit code $LASTEXITCODE."
     }
 
-    Write-Host "[3/6] Building frontend production bundle (Vite)..."
+    Write-Host "[3/6] Frontend build"
     & npm --prefix frontend run build
     if ($LASTEXITCODE -ne 0) {
         throw "Frontend production build failed with exit code $LASTEXITCODE."
     }
 
-    Write-Host "[4/6] Building single-file executable (PyInstaller)..."
+    Write-Host "[4/6] PyInstaller"
     & $PyInstallerExe --clean --noconfirm $SpecPath
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed with exit code $LASTEXITCODE."
@@ -44,7 +44,7 @@ try {
         throw "Expected executable was not produced at $ExePath."
     }
 
-    Write-Host "[5/6] Running frozen executable smoke check (--smoke-check)..."
+    Write-Host "[5/6] Smoke check"
     $SmokeOut = [System.IO.Path]::GetTempFileName()
     $SmokeErr = [System.IO.Path]::GetTempFileName()
     try {
@@ -70,7 +70,7 @@ try {
         Remove-Item -LiteralPath $SmokeOut, $SmokeErr -Force -ErrorAction SilentlyContinue
     }
 
-    Write-Host "[6/6] Generating and verifying dist\SHA256SUMS.txt..."
+    Write-Host "[6/6] SHA256SUMS.txt"
     $Hash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $SumsContent = "$Hash  InstagramUnsave.exe`n"
     [System.IO.File]::WriteAllText(

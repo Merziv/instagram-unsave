@@ -1,5 +1,3 @@
-"""Ultra-safe automatic background indexer for authenticated user's saved posts."""
-
 from __future__ import annotations
 
 import asyncio
@@ -36,12 +34,10 @@ class SavedIndexConfig:
 
 
 class _IndexCancelledError(Exception):
-    """Internal sentinel raised when a background batch is paused or cancelled."""
+    pass
 
 
 class SavedIndexService:
-    """Coordinates low-impact startup and periodic background indexing of saved posts."""
-
     def __init__(
         self,
         store: RunStore,
@@ -132,7 +128,6 @@ class SavedIndexService:
             self._draining_tasks.add(self._active_task)
 
     async def pause_and_wait(self, timeout: float = 2.0) -> None:
-        """Cancel any active/draining batch and wait for it to close its client before returning."""
         self._cancel_active_batch()
         pending = [
             t
@@ -177,7 +172,7 @@ class SavedIndexService:
                         reason="already_running",
                         summary=self.get_summary(viewer_user_id),
                     )
-                # Drain previous account's task cleanly so two accounts never hit Instagram concurrently.
+                # Two accounts must not send requests at the same time.
                 await self.pause_and_wait(timeout=2.0)
 
             state = self._store.get_or_create_saved_index_state(viewer_user_id)
@@ -330,7 +325,7 @@ class SavedIndexService:
 
             # Phase A: Head sync, only after the saved list was read before. The first batch starts the tail from page 1.
             if self._store.has_items_from_saved_list(viewer_user_id):
-                # Phase A1: Catch brand-new saves from top of feed.
+                # Phase A1: Posts saved since the last batch, from the top of the list.
                 head_cursor: str | None = None
                 head_pages = 0
                 hit_known = False
@@ -350,8 +345,8 @@ class SavedIndexService:
                         break
                     head_cursor = page.next_max_id
 
-                # If >max_head_requests_per_batch pages of new saves arrived, persist head_gap_cursor
-                # so the next batch fills the gap instead of silently skipping older new saves.
+                # With more new pages than max_head_requests_per_batch, store head_gap_cursor
+                # so that the next batch reads the pages this one leaves out.
                 # One line per burst, the newest last: a new burst must not replace an open gap.
                 state = self._store.get_or_create_saved_index_state(viewer_user_id)
                 gap_cursors = (state.head_gap_cursor or "").splitlines()
@@ -361,7 +356,7 @@ class SavedIndexService:
                         viewer_user_id, head_gap_cursor="\n".join(gap_cursors)
                     )
                 else:
-                    # Phase A2: Drain gaps persisted after earlier bursts of saves.
+                    # Phase A2: Read the gaps left by earlier batches.
                     seen_gap_cursors = set(gap_cursors)
                     while gap_cursors and batch_requests < batch_budget:
                         try:
@@ -400,7 +395,7 @@ class SavedIndexService:
                         viewer_user_id, last_error=None
                     )
 
-            # Phase B: Tail backfill deeper into saved history.
+            # Phase B: Older posts, from where the last batch stopped.
             state = self._store.get_or_create_saved_index_state(viewer_user_id)
             if not state.tail_complete:
                 tail_cursor = state.tail_cursor

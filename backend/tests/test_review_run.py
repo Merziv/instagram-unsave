@@ -1,5 +1,3 @@
-"""Scan that stops before unsaving, so the user can pick the items to unsave."""
-
 from __future__ import annotations
 
 import asyncio
@@ -49,8 +47,6 @@ from backend.tests.test_unsave_service import (
 
 
 class ReviewClient(FakeInstagramClient):
-    """Fake client that also answers the one-item check and counts it."""
-
     def __post_init__(self) -> None:
         super().__post_init__()
         self.status_calls: list[str] = []

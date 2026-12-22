@@ -161,7 +161,7 @@ export default function App(): JSX.Element {
               }
             })
             .catch(() => {
-              // Ignore non-critical refresh failure after run completion.
+              // The panel keeps its old numbers.
             });
         }
       };
@@ -192,7 +192,7 @@ export default function App(): JSX.Element {
               }
             })
             .catch(() => {
-              // Keep waiting or let user inspect history.
+              // The run can still be opened from the history.
             });
         }
       );
@@ -227,7 +227,7 @@ export default function App(): JSX.Element {
       } else if (result.status === "update_available") {
         setUpdateCheck(result);
       } else {
-        // Silent background boot check: stay calm if offline or no release exists yet.
+        // The check at startup shows no error when offline.
         setUpdateCheck(null);
       }
     } catch (error) {
@@ -275,7 +275,7 @@ export default function App(): JSX.Element {
                   setSavedIndex(idx);
                 }
               } catch {
-                // Local index is non-blocking.
+                // The app works without the index.
               }
 
               if (!mountedRef.current || seq !== sessionCheckSeqRef.current) {
@@ -294,7 +294,7 @@ export default function App(): JSX.Element {
                   setSavedIndex(tickRes.summary);
                 }
               } catch {
-                // Silent background tick never blocks normal app usage.
+                // The next tick tries again.
               }
             })();
           } else {
@@ -383,7 +383,7 @@ export default function App(): JSX.Element {
         }
       })
       .catch(() => {
-        // Offline or dev backend without app info should never block usage.
+        // The app works without this info.
       });
 
     void runUpdateCheck(false);
@@ -398,7 +398,7 @@ export default function App(): JSX.Element {
   useEffect(() => {
     const ping = () => {
       void Promise.resolve(sendHeartbeat()).catch(() => {
-        // Ignore transient network/shutdown errors from desktop heartbeat.
+        // The next heartbeat tries again.
       });
     };
 
@@ -410,7 +410,6 @@ export default function App(): JSX.Element {
     };
   }, []);
 
-  // Poll local saved index only while a quiet background batch is actively running.
   useEffect(() => {
     const viewerId = session?.valid ? (session.user_id ?? null) : null;
     if (!viewerId || !savedIndex?.running) {
@@ -429,7 +428,7 @@ export default function App(): JSX.Element {
           }
         })
         .catch(() => {
-          // Ignore transient poll errors.
+          // The next poll tries again.
         });
     }, SAVED_INDEX_POLL_MS);
 
@@ -438,7 +437,7 @@ export default function App(): JSX.Element {
     };
   }, [savedIndex?.running, session?.user_id, session?.valid]);
 
-  // Quiet randomized periodic background tick (2.5-3.5 h) while idle with auto-index enabled.
+  // The next batch of the index starts after a random 2.5 to 3.5 h.
   useEffect(() => {
     const viewerId = session?.valid ? (session.user_id ?? null) : null;
     if (
@@ -478,7 +477,7 @@ export default function App(): JSX.Element {
             }
           })
           .catch(() => {
-            // Silent background tick never interrupts user.
+            // The next tick tries again.
           })
           .finally(() => {
             if (
@@ -519,7 +518,7 @@ export default function App(): JSX.Element {
     setSavedIndex(null);
     setAuthorHints([]);
     void Promise.resolve(cancelSavedIndex()).catch(() => {
-      // Ignore transient cancel failure on profile switch.
+      // The old batch ends on its own.
     });
   };
 
@@ -531,7 +530,7 @@ export default function App(): JSX.Element {
     setSavedIndex(null);
     setAuthorHints([]);
     void Promise.resolve(cancelSavedIndex()).catch(() => {
-      // Ignore transient cancel failure on container switch.
+      // The old batch ends on its own.
     });
   };
 
@@ -569,7 +568,7 @@ export default function App(): JSX.Element {
         setSavedIndex(updated);
       }
     } catch {
-      // Keep UI calm on transient settings error.
+      // The toggle keeps its old state.
     } finally {
       if (mountedRef.current) {
         setTogglingAutoIndex(false);
@@ -870,7 +869,6 @@ export default function App(): JSX.Element {
                 <span
                   className="saved-count-pill"
                   data-testid="saved-total-count"
-                  title="Łączna liczba zapisanych postów z kolekcji Wszystkie posty"
                 >
                   {displaySavedTotal.toLocaleString("pl-PL")} zapisanych
                 </span>

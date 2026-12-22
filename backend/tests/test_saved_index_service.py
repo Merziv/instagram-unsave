@@ -1,5 +1,3 @@
-"""Tests for the ultra-safe automatic local saved-posts index service."""
-
 from __future__ import annotations
 
 import asyncio
@@ -555,7 +553,7 @@ async def test_transient_network_error_and_single_zero_insert_tail_page_do_not_b
     await svc1.wait_for_batch()
     assert store.get_or_create_saved_index_state("99").tail_cursor == "TAIL_A"
 
-    # Batch 2: single zero-insert tail page with a fresh cursor advances cleanly and fetches new items on next page.
+    # Batch 2: a page with nothing new does not stop the batch, the next page has new items.
     clock.advance(minutes=35)
     client2 = FakeSavedClient(
         {
@@ -624,7 +622,7 @@ async def test_head_sync_persists_head_gap_cursor_when_over_two_pages_of_new_sav
     await svc.trigger_tick(_session("99"))
     await svc.wait_for_batch()
     assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
-    assert svc.get_summary("99").indexed_count == 4  # new_3 captured, not lost!
+    assert svc.get_summary("99").indexed_count == 4  # and new_3
 
 
 async def test_concurrent_trigger_tick_during_account_switch_spawns_only_one_batch(
@@ -719,7 +717,7 @@ async def test_head_only_sync_and_expired_cooldown_clear_stale_last_error(
     await svc.wait_for_batch()
     assert svc.get_summary("99").last_error is None
 
-    # Expired cooldown while auto_enabled=False must also clear stale last_error in get_summary().
+    # An expired pause clears its error also when the index is off.
     svc.record_safety_cooldown("99", "HTTP 429 rate limit")
     await svc.set_auto_enabled("99", False)
     assert svc.get_summary("99").cooldown_until is not None

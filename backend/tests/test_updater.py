@@ -1,5 +1,3 @@
-"""Tests for GitHub Release update checker and SHA-256 verified downloader."""
-
 from __future__ import annotations
 
 import hashlib
@@ -185,7 +183,6 @@ def test_parse_sha256sums_formats_and_normalization() -> None:
         == digest_lower
     )
 
-    # Non-matching names, invalid digest lengths, or unrelated subdirectories return None
     assert parse_sha256sums(f"{other_digest}  OtherApp.exe\n", "InstagramUnsave.exe") is None
     assert (
         parse_sha256sums(f"{digest_lower}  other/InstagramUnsave.exe\n", "InstagramUnsave.exe")
@@ -197,7 +194,6 @@ def test_parse_sha256sums_formats_and_normalization() -> None:
     )
     assert parse_sha256sums("deadbeef  InstagramUnsave.exe\n", "InstagramUnsave.exe") is None
 
-    # Conflicting duplicate entries for the same asset return None
     conflicting = (
         f"{digest_lower}  InstagramUnsave.exe\n"
         f"{other_digest}  InstagramUnsave.exe\n"
@@ -287,7 +283,6 @@ async def test_check_for_update_available_and_headers(monkeypatch) -> None:
     assert result.can_self_update is True
     assert result.error is None
 
-    # Frozen on non-Windows must disable can_self_update by default
     monkeypatch.setattr(sys, "platform", "linux")
     linux_result = await updater.check_for_update()
     assert linux_result.status == UpdateStatus.UPDATE_AVAILABLE
@@ -317,7 +312,6 @@ async def test_check_for_update_up_to_date_and_missing_assets(monkeypatch) -> No
     assert result.can_self_update is False
     assert result.error is None
 
-    # Newer release without SHA256SUMS.txt cannot self-update even on frozen Windows
     def missing_checksum_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -472,7 +466,7 @@ async def test_download_and_verify_update_follows_github_redirect_and_strips_tok
     # No .part leftover
     assert list(dest_dir.iterdir()) == [verified_path]
 
-    # Authorization header must ONLY be sent to github.com, NEVER forwarded to CDN hosts
+    # The token goes to github.com and not to the CDN.
     auth_by_url = dict(recorded)
     assert auth_by_url[checksum_initial_url] == "Bearer ghp_private_repo_token"
     assert auth_by_url[checksum_cdn_url] is None
@@ -504,7 +498,6 @@ async def test_download_rejects_tampered_and_truncated_assets_and_deletes_file(
         can_self_update=True,
     )
 
-    # Case A: Tampered payload
     tampered_dir = tmp_path / "tampered"
 
     def tampered_handler(request: httpx.Request) -> httpx.Response:
@@ -522,7 +515,6 @@ async def test_download_rejects_tampered_and_truncated_assets_and_deletes_file(
     assert not (tampered_dir / f"{RELEASE_ASSET_NAME}.part").exists()
     assert list(tampered_dir.iterdir()) == []
 
-    # Case B: Truncated payload
     truncated_dir = tmp_path / "truncated"
 
     def truncated_handler(request: httpx.Request) -> httpx.Response:
@@ -540,7 +532,6 @@ async def test_download_rejects_tampered_and_truncated_assets_and_deletes_file(
     assert not (truncated_dir / f"{RELEASE_ASSET_NAME}.part").exists()
     assert list(truncated_dir.iterdir()) == []
 
-    # Case C: Missing entry in SHA256SUMS.txt
     missing_entry_dir = tmp_path / "missing_entry"
     exe_requested = False
 
@@ -561,7 +552,6 @@ async def test_download_rejects_tampered_and_truncated_assets_and_deletes_file(
     assert not (missing_entry_dir / RELEASE_ASSET_NAME).exists()
     assert not (missing_entry_dir / f"{RELEASE_ASSET_NAME}.part").exists()
 
-    # Case D: Existing staged file must remain untouched if a new download fails checksum
     existing_dir = tmp_path / "preserve_existing"
     existing_dir.mkdir()
     existing_file = existing_dir / RELEASE_ASSET_NAME
@@ -756,7 +746,7 @@ async def test_download_rejects_untrusted_or_downgraded_redirect_before_followin
         download_url=exe_url,
         checksum_url=sums_url,
     )
-    # Also verify client-level follow_redirects=True cannot bypass manual validation!
+    # A client that follows redirects on its own must not skip the checks.
     updater = GitHubReleaseUpdater(
         http_client_factory=lambda: httpx.AsyncClient(
             transport=httpx.MockTransport(handler),
@@ -816,7 +806,6 @@ async def test_download_enforces_max_5_redirects(tmp_path: Path) -> None:
         for i in range(7)
     ]
 
-    # 5 redirects (hop-0 -> hop-1 -> hop-2 -> hop-3 -> hop-4 -> hop-5=200) succeeds
     def five_hop_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == sums_url:
@@ -840,7 +829,6 @@ async def test_download_enforces_max_5_redirects(tmp_path: Path) -> None:
     result_path = await updater_ok.download_and_verify_update(check, tmp_path / "five_hops")
     assert result_path.read_bytes() == payload
 
-    # 6 redirects fails with UpdateError
     def six_hop_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == sums_url:

@@ -88,7 +88,7 @@ function getVerificationPresentation({ verification, unsaved_items }: RunReport)
       };
     }
     return {
-      label: "Zweryfikowano przeglądem read-only",
+      label: "Zweryfikowano",
       className: "verification-pill verification-pill-verified",
     };
   }

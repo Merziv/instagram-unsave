@@ -1,5 +1,3 @@
-"""SQLite persistence for resumable scan runs, pagination cursors, and reports."""
-
 from __future__ import annotations
 
 import sqlite3
@@ -104,8 +102,6 @@ def _resolve_utc_now(ts: str | None) -> datetime:
 
 
 class RunStore:
-    """Thread-safe SQLite WAL store for scan checkpoints and reports (never stores cookies)."""
-
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -494,7 +490,6 @@ class RunStore:
                 raise KeyError(f"Run '{run_id}' not found.")
 
     def recover_interrupted_runs(self) -> int:
-        """Mark stale 'running' rows from a prior crash/forced exit as aborted."""
         now = utc_now_iso()
         green_values = tuple(s.value for s in _GREEN_STATUSES)
         with self._connect() as conn:

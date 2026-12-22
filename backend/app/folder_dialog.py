@@ -20,7 +20,6 @@ _CANCELLED = -2147023673
 
 
 def open_path(path: Path) -> None:
-    """Open a file in the program Windows uses for its type, or a folder in Explorer."""
     import ctypes
 
     user32 = ctypes.WinDLL("user32")
@@ -32,7 +31,6 @@ def open_path(path: Path) -> None:
 
 
 def choose_folder(start: Path) -> Path | None:
-    """Ask for a folder, beginning in *start*. Return None when the user closes the window without a choice."""
     import ctypes
     from ctypes import c_uint, c_void_p, c_wchar_p, pointer
 

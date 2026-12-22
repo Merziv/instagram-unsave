@@ -76,7 +76,6 @@ body,
   border: 0;
 }
 
-/* Native slim dark scrollbars */
 * {
   scrollbar-width: thin;
   scrollbar-color: #2e3546 transparent;
@@ -100,7 +99,6 @@ body,
   background: #404a61;
 }
 
-/* Compact desktop shell */
 .desktop-app {
   display: flex;
   flex-direction: column;
@@ -218,7 +216,6 @@ body,
   white-space: nowrap;
 }
 
-/* Main scrollable column */
 .desktop-main {
   flex: 1 1 auto;
   min-height: 0;
@@ -242,7 +239,6 @@ body,
   gap: 16px;
 }
 
-/* Unified command panel */
 .command-panel {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -297,7 +293,6 @@ body,
   white-space: nowrap;
 }
 
-/* Options strip */
 .options-row {
   display: flex;
   flex-wrap: wrap;
@@ -385,7 +380,6 @@ body,
   flex-shrink: 0;
 }
 
-/* Fields */
 .field-group {
   display: flex;
   flex-direction: column;
@@ -445,7 +439,6 @@ body,
   padding-left: 28px;
 }
 
-/* Buttons */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -527,8 +520,6 @@ body,
   background: rgba(239, 68, 68, 0.22);
 }
 
-/* Idle footer */
-/* Alerts */
 .inline-alert {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
@@ -549,7 +540,6 @@ body,
   color: var(--text-secondary);
 }
 
-/* Badges */
 .badge {
   display: inline-flex;
   align-items: center;
@@ -586,7 +576,6 @@ body,
   border-color: rgba(96, 165, 250, 0.35);
 }
 
-/* Cards for active progress and reports */
 .card,
 .stage-card {
   background: var(--surface);
@@ -595,7 +584,6 @@ body,
   padding: 15px 18px;
 }
 
-/* Live Progress */
 .progress-card {
   display: flex;
   flex-direction: column;
@@ -741,7 +729,6 @@ body,
   color: var(--red);
 }
 
-/* History strip */
 .history-strip {
   display: flex;
   flex-direction: column;
@@ -839,7 +826,6 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Result Report */
 .report-card {
   display: flex;
   flex-direction: column;
@@ -1117,7 +1103,6 @@ body,
   margin-top: 6px;
 }
 
-/* Update Banner */
 .update-banner {
   border-radius: var(--radius);
   padding: 10px 12px;
@@ -1234,7 +1219,6 @@ body,
   font-weight: 600;
 }
 
-/* Top Authors panel */
 .top-authors-card {
   display: flex;
   flex-direction: column;
@@ -1365,7 +1349,6 @@ body,
   color: var(--text-muted);
 }
 
-/* Picking the items to unsave */
 .picker {
   flex: 1 1 auto;
   min-height: 0;

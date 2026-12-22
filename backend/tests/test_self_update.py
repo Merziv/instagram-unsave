@@ -1,5 +1,3 @@
-"""Tests for rollback-safe Windows atomic self-updater and /api/update/* endpoints."""
-
 from __future__ import annotations
 
 import asyncio
@@ -139,8 +137,7 @@ def test_swap_script_atomically_replaces_exe_after_pid_exits(tmp_path: Path) -> 
     current_exe.write_bytes(b"v1")
     staged_exe.write_bytes(b"v2")
 
-    # Spawn a short-lived Python child holding a read handle on current_exe until it exits,
-    # verifying both PID waiting and atomic swap once the process terminates.
+    # The child keeps current_exe open, so the swap has to wait until it exits.
     child = subprocess.Popen(
         [
             sys.executable,
@@ -201,7 +198,7 @@ def test_swap_script_rolls_back_bak_if_staged_file_missing(tmp_path: Path) -> No
     missing_staged_exe = updates_dir / "0.2.0" / "missing_new.exe"
     current_exe.write_bytes(b"v1")
 
-    # Spawn and wait for a tiny process so we have a guaranteed non-running PID.
+    # A PID that no longer runs.
     dead_child = subprocess.Popen(
         [sys.executable, "-c", "pass"],
         stdin=subprocess.DEVNULL,
@@ -237,8 +234,7 @@ def test_swap_script_rolls_back_bak_if_staged_file_missing(tmp_path: Path) -> No
 def test_swap_script_handles_quotes_brackets_spaces_and_polish_unicode_paths(
     tmp_path: Path,
 ) -> None:
-    # Includes ASCII apostrophe ('), Unicode right single quotation mark (\u2019),
-    # brackets, spaces, and Polish diacritics — all single-quote delimiters in PowerShell 5.1.
+    # PowerShell 5.1 also ends a string at the curly quote \u2019.
     tricky_dir = tmp_path / "O'Brien\u2019s [v1] Łódź"
     staged_dir = tmp_path / "użytkownik\u2019s [update]"
     updates_dir = tmp_path / "skrypt's\u2019 [dir]"
@@ -275,7 +271,7 @@ def test_swap_script_handles_quotes_brackets_spaces_and_polish_unicode_paths(
 
 
 def test_build_windows_swap_script_quoting_relaunch_and_validation(tmp_path: Path) -> None:
-    # Verify all 5 PowerShell 5.1 single-quote characters are doubled.
+    # PowerShell 5.1 takes all five characters for a single quote.
     current = tmp_path / "a'b\u2018c\u2019d\u201ae\u201bf" / "InstagramUnsave.exe"
     staged = tmp_path / "updates" / "InstagramUnsave.exe"
 
@@ -408,7 +404,7 @@ def test_apply_update_endpoint_refuses_in_dev_mode_and_blocks_during_active_scan
         asset_size=1234,
         download_url=exe_url,
         checksum_url=sums_url,
-        # Even if an updater claimed can_self_update=True, dev mode current_exe is None!
+        # Wrong here: dev mode has no .exe to replace.
         can_self_update=True,
     )
     dev_updater = _StubUpdater(dev_check)
@@ -569,7 +565,6 @@ def test_apply_update_endpoint_handles_errors_up_to_date_and_python_exe_guard(
     fake_exe = tmp_path / RELEASE_ASSET_NAME
     fake_exe.write_bytes(b"MZ")
 
-    # 1. Default wiring on create_app
     default_app = create_app(
         db_path=tmp_path / "default.db",
         frontend_dist_dir=tmp_path / "no_dist",
@@ -578,7 +573,6 @@ def test_apply_update_endpoint_handles_errors_up_to_date_and_python_exe_guard(
     assert default_app.state.update_stager is stage_windows_self_update
     assert default_app.state.current_exe_provider is get_current_executable_path
 
-    # 2. Check ERROR -> 502
     err_updater = _StubUpdater(
         UpdateCheckResult(
             status=UpdateStatus.ERROR,
@@ -598,7 +592,6 @@ def test_apply_update_endpoint_handles_errors_up_to_date_and_python_exe_guard(
         assert resp.status_code == 502
         assert resp.json()["detail"] == "GitHub offline"
 
-    # 3. UP_TO_DATE -> 400
     uptodate_updater = _StubUpdater(
         UpdateCheckResult(
             status=UpdateStatus.UP_TO_DATE,
@@ -618,7 +611,6 @@ def test_apply_update_endpoint_handles_errors_up_to_date_and_python_exe_guard(
         assert resp.status_code == 400
         assert resp.json()["detail"] == "Aplikacja jest już aktualna."
 
-    # 4. UpdateError during download/verification -> 502, stager & shutdown NOT called
     bad_dl_stager: list[Any] = []
     bad_dl_shutdown: list[bool] = []
     bad_dl_updater = _StubUpdater(
@@ -647,7 +639,7 @@ def test_apply_update_endpoint_handles_errors_up_to_date_and_python_exe_guard(
         assert bad_dl_stager == []
         assert bad_dl_shutdown == []
 
-    # 5. Defense-in-depth: even if current_exe_provider somehow points to python.exe, refuse!
+    # python.exe is never replaced.
     py_stager: list[Any] = []
     py_shutdown: list[bool] = []
     py_updater = _StubUpdater(
@@ -676,7 +668,7 @@ def test_apply_update_endpoint_handles_errors_up_to_date_and_python_exe_guard(
         assert py_stager == []
         assert py_shutdown == []
 
-    # 6. can_self_update=False (e.g. missing SHA256SUMS.txt) even when frozen -> manual_required
+    # A release without SHA256SUMS.txt.
     no_checksum_stager: list[Any] = []
     no_checksum_shutdown: list[bool] = []
     no_checksum_updater = _StubUpdater(
@@ -705,7 +697,6 @@ def test_apply_update_endpoint_handles_errors_up_to_date_and_python_exe_guard(
         assert no_checksum_stager == []
         assert no_checksum_shutdown == []
 
-    # 7. Stager OSError -> 500 and shutdown_callback is NOT invoked
     fail_stage_shutdown: list[bool] = []
     fail_stage_updater = _StubUpdater(
         UpdateCheckResult(
@@ -736,7 +727,6 @@ def test_apply_update_endpoint_handles_errors_up_to_date_and_python_exe_guard(
         assert fail_stage_shutdown == []
         assert fail_stage_app.state.update_staged is False
 
-    # 8. Omitting updates_dir falls back to runtime_paths.get_updates_dir()
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))

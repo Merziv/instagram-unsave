@@ -1,5 +1,3 @@
-"""Tests for FastAPI REST & SSE routes, username normalization, CORS, and cookie safety."""
-
 from __future__ import annotations
 
 import asyncio
@@ -77,8 +75,6 @@ class FakeBlockingClient:
 
 
 class FakeStatefulClient:
-    """In-memory Instagram client tracking saved state across scan, resume, and verify."""
-
     def __init__(
         self,
         saved_state: dict[str, bool],

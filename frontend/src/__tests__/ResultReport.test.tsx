@@ -93,7 +93,7 @@ describe("ResultReport", () => {
     expect(within(afterCard).getByText("0")).toBeInTheDocument();
     expect(within(afterCard).getByText("0 postów, 0 rolek")).toBeInTheDocument();
 
-    expect(screen.getByText("Zweryfikowano przeglądem read-only")).toBeInTheDocument();
+    expect(screen.getByText("Zweryfikowano")).toBeInTheDocument();
 
     const greenGroup = screen.getByTestId("green-group");
     const links = within(greenGroup).getAllByRole("link");
@@ -265,7 +265,7 @@ describe("ResultReport", () => {
     report.unsaved_items[1].status = "unsaved_unverified";
     render(<ResultReport report={report} />);
 
-    expect(screen.queryByText("Zweryfikowano przeglądem read-only")).not.toBeInTheDocument();
+    expect(screen.queryByText("Zweryfikowano")).not.toBeInTheDocument();
     const pill = screen.getByText("Zweryfikowano 2 z 3");
     expect(pill).toHaveClass("verification-pill-discrepancy");
     expect(pill).toHaveAttribute("title", expect.stringContaining("nie ma już na profilu"));

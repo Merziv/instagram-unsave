@@ -96,7 +96,6 @@ export function RunForm({
             type="button"
             className="btn target-submit-btn"
             disabled={isSubmitDisabled}
-            title="Skan pokaże zdjęcia zapisanych postów. Usuniesz tylko te, które zaznaczysz."
             onClick={() => start(true)}
           >
             Skanuj i wybierz
@@ -129,7 +128,7 @@ export function RunForm({
                     ? " segmented-option-active"
                     : ""
                 }`}
-                title="120 zapytań/h, 40 usunięć/h, częste przerwy bezpieczeństwa"
+                title="120 zapytań/h, 40 usunięć/h, częste przerwy"
               >
                 <input
                   type="radio"
@@ -162,7 +161,6 @@ export function RunForm({
           <label
             className="checkbox-row"
             htmlFor="verify-after"
-            title="Dodatkowy przegląd read-only po zakończeniu, potwierdzający liczbę zapisanych"
           >
             <input
               id="verify-after"

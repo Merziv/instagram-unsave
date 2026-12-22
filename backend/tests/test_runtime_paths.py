@@ -1,5 +1,3 @@
-"""Tests for version metadata, frozen runtime paths, and app lifecycle endpoints."""
-
 from __future__ import annotations
 
 import asyncio
@@ -82,7 +80,6 @@ def test_frozen_paths_resolve_meipass_and_localappdata(monkeypatch, tmp_path: Pa
     monkeypatch.delenv("IG_UNSAVE_DB_PATH", raising=False)
     monkeypatch.delenv("IG_UNSAVE_GITHUB_REPO", raising=False)
 
-    # Dev mode defaults
     monkeypatch.delattr(sys, "frozen", raising=False)
     monkeypatch.delattr(sys, "_MEIPASS", raising=False)
 
@@ -101,7 +98,6 @@ def test_frozen_paths_resolve_meipass_and_localappdata(monkeypatch, tmp_path: Pa
     assert runtime_paths.get_updates_dir() == repo_root / "data" / "updates"
     assert runtime_paths.get_current_executable_path() is None
 
-    # Frozen Windows mode
     meipass_dir = tmp_path / "meipass"
     local_app_data = tmp_path / "LocalAppData"
     fake_exe = tmp_path / "bin" / "InstagramUnsave.exe"
@@ -122,7 +118,6 @@ def test_frozen_paths_resolve_meipass_and_localappdata(monkeypatch, tmp_path: Pa
     assert runtime_paths.get_updates_dir() == local_app_data / "InstagramUnsave" / "updates"
     assert runtime_paths.get_current_executable_path() == fake_exe.resolve()
 
-    # Frozen non-Windows mode
     fake_home = tmp_path / "home"
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
@@ -150,7 +145,6 @@ def test_env_overrides_db_path_and_github_repo(monkeypatch, tmp_path: Path) -> N
     assert runtime_paths.get_default_db_path() == custom_db
     assert runtime_paths.get_github_repo() == "ExampleOrg/custom-repo"
 
-    # Override still applies when frozen
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "bundle"), raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
@@ -165,7 +159,7 @@ def test_app_info_heartbeat_and_shutdown_endpoints(monkeypatch, tmp_path: Path) 
     monkeypatch.delattr(sys, "frozen", raising=False)
     monkeypatch.delattr(sys, "_MEIPASS", raising=False)
 
-    # Also verify create_app picks up runtime_paths defaults for db_path and frontend_dist_dir
+    # create_app uses the same defaults.
     bundle_dir = tmp_path / "bundle"
     dist_dir = bundle_dir / "frontend" / "dist"
     dist_dir.mkdir(parents=True)
@@ -203,7 +197,6 @@ def test_app_info_heartbeat_and_shutdown_endpoints(monkeypatch, tmp_path: Path) 
             "can_self_update": False,
         }
 
-        # Frozen on Windows enables self-update and reflects env repo override
         monkeypatch.setattr(sys, "frozen", True, raising=False)
         monkeypatch.setattr(sys, "_MEIPASS", str(bundle_dir), raising=False)
         monkeypatch.setattr(sys, "platform", "win32")
@@ -234,7 +227,7 @@ def test_app_info_heartbeat_and_shutdown_endpoints(monkeypatch, tmp_path: Path) 
         assert sd_resp.json() == {"shutting_down": True}
         assert len(shutdowns) == 1
 
-    # Verify create_app resolves frozen frontend/dist from sys._MEIPASS when frontend_dist_dir is omitted
+    # create_app finds the frontend in the unpacked bundle.
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
     monkeypatch.delenv("IG_UNSAVE_DB_PATH", raising=False)
@@ -289,7 +282,7 @@ def test_shutdown_returns_409_while_scan_is_active_unless_forced(tmp_path: Path)
         assert forced.json() == {"shutting_down": True}
         assert len(shutdowns) == 1
 
-        # Without opening gate, active run must terminate cleanly with USER_CANCELLED
+        # The gate stays closed, so only a cancel can end the run.
         deadline = time.monotonic() + 2.0
         final_report = None
         while time.monotonic() < deadline:

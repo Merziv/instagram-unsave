@@ -103,8 +103,7 @@ export function SessionPanel({
           <strong>Brak aktywnej sesji:</strong>{" "}
           {session.error ?? "Nie udało się zweryfikować sesji Instagram."}
           <div className="inline-alert-hint">
-            Zaloguj się na instagram.com w wybranym profilu Firefox i kliknij
-            „Sprawdź sesję”.
+            Zaloguj się na instagram.com w wybranym profilu Firefox.
           </div>
         </div>
       )}

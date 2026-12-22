@@ -1,5 +1,3 @@
-"""FastAPI REST and SSE API routes for the Instagram Unsave backend."""
-
 from __future__ import annotations
 
 import asyncio
@@ -76,7 +74,6 @@ router = APIRouter(prefix="/api")
 
 
 def normalize_instagram_username(raw: str) -> str:
-    """Normalize a raw handle, @handle, or Instagram profile URL into a lowercase username."""
     text = (raw or "").strip()
     if not text:
         raise ValueError("Podaj nazwę użytkownika lub link do profilu Instagrama.")

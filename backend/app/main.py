@@ -1,5 +1,3 @@
-"""Localhost-only FastAPI application factory and static frontend host."""
-
 from __future__ import annotations
 
 import asyncio
@@ -81,7 +79,6 @@ def create_app(
     folder_chooser: Callable[[Path], Path | None] | None = None,
     path_opener: Callable[[Path], None] | None = None,
 ) -> FastAPI:
-    """Build and wire the localhost-only FastAPI application."""
     resolved_db = Path(db_path) if db_path is not None else get_default_db_path()
     resolved_cookie_extractor = cookie_extractor or extract_instagram_cookies
     resolved_profile_lister = profile_lister or list_firefox_profiles

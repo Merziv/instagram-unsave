@@ -1,4 +1,4 @@
-"""gallery-dl style Firefox profile, container, and lock-safe SQLite+WAL cookie extractor."""
+"""Finds Firefox profiles and reads their Instagram cookies, also while Firefox is running."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ _BUILTIN_CONTAINER_L10N = {
 
 
 class CookieExtractionError(Exception):
-    """Raised when Firefox profiles, containers, or Instagram cookies cannot be extracted."""
+    pass
 
 
 def _default_firefox_root() -> Path:
@@ -114,7 +114,6 @@ def _load_containers(profile_dir: Path) -> dict[str, int]:
 
 
 def list_firefox_profiles(firefox_root: Path | None = None) -> list[FirefoxProfileInfo]:
-    """Discover Firefox profiles and their public Multi-Account Containers."""
     root = Path(firefox_root) if firefox_root is not None else _default_firefox_root()
     profiles_ini_path = root / "profiles.ini"
     if not profiles_ini_path.is_file():
@@ -289,7 +288,6 @@ def extract_instagram_cookies(
     container: str | None = None,
     firefox_root: Path | None = None,
 ) -> SessionCookies:
-    """Extract active Instagram session cookies from a Firefox profile/container."""
     profile_name, profile_dir = _resolve_profile(profile, firefox_root)
 
     normalized_container: str | None = None
@@ -352,7 +350,6 @@ def _find_firefox() -> str | None:
 
 
 def open_in_firefox(url: str, profile: str | None = None) -> None:
-    """Open a page as a new tab of the Firefox profile that holds the Instagram session."""
     firefox = _find_firefox()
     if firefox is None:
         raise FileNotFoundError("nie znaleziono programu Firefox")

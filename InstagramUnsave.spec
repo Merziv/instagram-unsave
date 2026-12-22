@@ -1,6 +1,4 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller single-file build specification for InstagramUnsave.exe."""
-
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files

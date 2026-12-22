@@ -164,15 +164,10 @@ export function UpdateBanner({
                 type="button"
                 className="btn btn-primary"
                 disabled={scanActive || updating}
-                title={
-                  scanActive
-                    ? "Zatrzymaj skanowanie przed aktualizacją"
-                    : undefined
-                }
                 onClick={onApply}
               >
                 {updating
-                  ? "Pobieranie i weryfikacja SHA-256..."
+                  ? "Pobieranie..."
                   : "Pobierz i zaktualizuj"}
               </button>
               {isSafeHttpUrl(releaseUrl) && (

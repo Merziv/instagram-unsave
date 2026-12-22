@@ -84,7 +84,7 @@ describe("UpdateBanner", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
-  it("shows SHA-256 verification status and disables buttons while updating", () => {
+  it("disables buttons while updating", () => {
     render(
       <UpdateBanner
         appInfo={baseAppInfo}
@@ -101,7 +101,7 @@ describe("UpdateBanner", () => {
     );
 
     const applyBtn = screen.getByRole("button", {
-      name: /Pobieranie i weryfikacja SHA-256\.\.\./i,
+      name: /Pobieranie\.\.\./,
     });
     expect(applyBtn).toBeDisabled();
     expect(screen.getByRole("button", { name: /Później/i })).toBeDisabled();

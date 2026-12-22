@@ -1,4 +1,4 @@
-"""Firefox-impersonated Instagram Polaris GraphQL client with live Relay op discovery and safety checks."""
+"""Client of Instagram's GraphQL API. The IDs of its queries are read from the site's JS files."""
 
 from __future__ import annotations
 
@@ -137,8 +137,6 @@ class HttpTransport(Protocol):
 
 
 class CurlCffiTransport:
-    """Default production HTTP transport using curl_cffi Firefox impersonation."""
-
     def __init__(self, *, impersonate: str = "firefox", timeout: float = 30.0) -> None:
         self._impersonate = impersonate
         self._timeout = timeout
@@ -196,7 +194,6 @@ _CDN_CACHE_EXPIRES_AT: float = 0.0
 
 
 def clear_cdn_ops_cache() -> None:
-    """Clear process-level cached Relay doc_ids and providers."""
     global _CDN_CACHE_EXPIRES_AT
     _CDN_OPS_CACHE.clear()
     _CDN_PROVIDERS_CACHE.clear()
@@ -273,7 +270,6 @@ def _require_complete_feed_page(
 
 
 def is_media_link(url: str) -> bool:
-    """Tell if the link leads to one of Instagram's photo and video servers."""
     parts = urlsplit(url)
     return parts.scheme == "https" and (parts.hostname or "").endswith(_MEDIA_HOST_SUFFIXES)
 
@@ -319,8 +315,6 @@ def _author_username(media: dict[str, Any]) -> str:
 
 
 class InstagramClient:
-    """Async Instagram Polaris GraphQL client backed by a Firefox session cookie jar."""
-
     WEB_APP_ID = "936619743392459"
     ASBD_ID = "129477"
     BASE_URL = "https://www.instagram.com"
@@ -340,7 +334,7 @@ class InstagramClient:
         self._transport: HttpTransport = (
             transport if transport is not None else CurlCffiTransport()
         )
-        # Enable live static-CDN Relay op discovery for real transport by default; skip in mock tests unless enabled.
+        # A mock transport has no CDN files to read.
         self._discover_cdn_ops: bool = (
             (transport is None) if discover_cdn_ops is None else discover_cdn_ops
         )
@@ -499,11 +493,11 @@ class InstagramClient:
             _CDN_CACHE_EXPIRES_AT = time.monotonic() + _CDN_OPS_CACHE_TTL_SECONDS
             await asyncio.gather(*(_scan(u) for u in batch))
             if _CDN_SCANNED_URLS_CACHE.isdisjoint(batch):
-                return  # The CDN does not answer; do not wait for a timeout of every file.
+                return  # The CDN does not answer, so do not wait for the timeout of every file.
             self._adopt_cdn_cache()
 
     async def _bootstrap_html(self, path: str) -> tuple[str, str | None]:
-        """Fetch an Instagram HTML page to extract live lsd/fb_dtsg tokens and optional profile_id."""
+        """Load a page for its lsd and fb_dtsg tokens. Return the HTML and the profile ID, if there is one."""
         url = f"{self.BASE_URL}{path}"
         resp = await self._send_raw("GET", url, headers=self._build_html_headers())
 
@@ -984,7 +978,6 @@ class InstagramClient:
             )
 
     async def fetch_saved_total_count(self) -> int | None:
-        """Read-only lookup of total saved media count via ALL_MEDIA_AUTO_COLLECTION."""
         body = await self._post_graphql(
             "PolarisProfileSavedTabContentQuery",
             {"collection_types": ["ALL_MEDIA_AUTO_COLLECTION"], "first": 1},
@@ -1020,7 +1013,6 @@ class InstagramClient:
         *,
         count: int = 50,
     ) -> SavedIndexPage:
-        """Read-only paginated fetch of authenticated user's saved posts with author usernames."""
         params: dict[str, str] = {"count": str(max(1, int(count)))}
         if max_id:
             params["max_id"] = str(max_id)

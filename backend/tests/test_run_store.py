@@ -75,7 +75,6 @@ def test_persists_checkpoints_dedups_seen_pks_and_builds_grouped_report(tmp_path
         resumable=True,
     )
 
-    # Reopen from disk to prove durability
     reopened = RunStore(db)
     cp = reopened.get_checkpoint(run_id)
     assert cp.run_id == run_id
@@ -124,13 +123,11 @@ def test_update_progress_unset_preserves_and_none_clears_cursors(tmp_path: Path)
     assert cp.posts_cursor == "p_cur_1"
     assert cp.reels_cursor == "r_cur_1"
 
-    # Omitting cursors leaves them untouched
     store.update_progress(run_id, scanned_posts=33)
     cp = store.get_checkpoint(run_id)
     assert cp.posts_cursor == "p_cur_1"
     assert cp.reels_cursor == "r_cur_1"
 
-    # Passing None explicitly clears only that cursor
     store.update_progress(run_id, posts_cursor=None, posts_done=True)
     cp = store.get_checkpoint(run_id)
     assert cp.posts_cursor is None
@@ -142,7 +139,7 @@ def test_verification_completed_drives_current_saved_and_upsert_moves_item_group
     store = RunStore(tmp_path / "runs.db")
     run_id = store.create_run("creator", SafetyPresetName.CONSERVATIVE, verify_after=True)
 
-    # Initially optimistically marked unsaved (green)
+    # Green until the check
     store.upsert_saved_item(
         run_id,
         SavedItemRecord(
@@ -378,7 +375,6 @@ def test_saved_index_schema_has_no_cookie_columns_and_aggregates_top_authors(tmp
     assert inserted == 5
     assert store.get_saved_index_known_pks("viewer_a", ["1", "5", "999"]) == {"1", "5"}
 
-    # Second account must remain completely isolated.
     store.get_or_create_saved_index_state("viewer_b", "bob")
     store.upsert_saved_index_items(
         "viewer_b",

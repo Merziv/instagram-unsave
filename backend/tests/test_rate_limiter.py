@@ -1,5 +1,3 @@
-"""Tests for rate limiting, cooldown scheduling, and Instagram block signal classification."""
-
 from __future__ import annotations
 
 import asyncio

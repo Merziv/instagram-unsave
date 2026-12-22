@@ -1,5 +1,3 @@
-"""GitHub Releases update checker and SHA-256 verified asset downloader."""
-
 from __future__ import annotations
 
 import hashlib
@@ -38,11 +36,10 @@ _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class UpdateError(Exception):
-    """Raised when an update artifact cannot be safely downloaded or verified."""
+    pass
 
 
 def parse_semver(raw: str) -> tuple[int, int, int]:
-    """Parse a strict MAJOR.MINOR.PATCH version (optional leading v/V)."""
     if not isinstance(raw, str):
         raise ValueError("Version must be a string.")
     match = _SEMVER_RE.match(raw.strip())
@@ -52,12 +49,10 @@ def parse_semver(raw: str) -> tuple[int, int, int]:
 
 
 def is_newer_version(current: str, candidate: str) -> bool:
-    """Return True when candidate SemVer is strictly newer than current."""
     return parse_semver(candidate) > parse_semver(current)
 
 
 def validate_download_url(url: str) -> str:
-    """Ensure a download or redirect URL uses HTTPS on an official GitHub host."""
     if not isinstance(url, str) or not url.strip():
         raise UpdateError("Pusty adres URL pobierania aktualizacji.")
     if "\\" in url or any(ch.isspace() or ord(ch) < 32 for ch in url):
@@ -95,7 +90,6 @@ def validate_download_url(url: str) -> str:
 
 
 def parse_sha256sums(text: str, asset_name: str) -> str | None:
-    """Extract the lowercase 64-hex SHA-256 digest for asset_name from SHA256SUMS.txt."""
     if not isinstance(text, str) or not isinstance(asset_name, str) or not asset_name.strip():
         return None
 
@@ -126,8 +120,6 @@ def parse_sha256sums(text: str, asset_name: str) -> str | None:
 
 
 class GitHubReleaseUpdater:
-    """Checks GitHub Releases for newer versions and verifies downloads with SHA-256."""
-
     def __init__(
         self,
         *,
@@ -183,7 +175,7 @@ class GitHubReleaseUpdater:
         return headers
 
     async def check_for_update(self) -> UpdateCheckResult:
-        """Query GitHub Releases API for the latest stable version; never raises unhandled."""
+        """Ask GitHub for the latest release. A failure is returned as an ERROR result, not raised."""
         can_self_update = self._resolve_can_self_update()
 
         def failed(message: str) -> UpdateCheckResult:
@@ -406,7 +398,6 @@ class GitHubReleaseUpdater:
     async def download_and_verify_update(
         self, check: UpdateCheckResult, dest_dir: Path
     ) -> Path:
-        """Download release binary + SHA256SUMS.txt over verified GitHub HTTPS and verify SHA-256."""
         asset_name = (check.asset_name or RELEASE_ASSET_NAME).strip()
         if (
             not asset_name
