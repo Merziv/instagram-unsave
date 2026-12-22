@@ -330,9 +330,10 @@ class SavedIndexSummary(BaseModel):
     running: bool = False
     tail_complete: bool = False
     requests_last_24h: int = 0
-    daily_limit: int = 30
     last_batch_at: str | None = None
     cooldown_until: str | None = None
+    scan_paused_until: str | None = None
+    scan_blocked: bool = False
     last_error: str | None = None
     top_authors: list[SavedAuthorStat] = Field(default_factory=list)
 

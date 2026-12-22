@@ -24,7 +24,6 @@ function makeSummary(
     running: false,
     tail_complete: false,
     requests_last_24h: 6,
-    daily_limit: 30,
     last_batch_at: "2026-12-21T17:00:00Z",
     cooldown_until: null,
     last_error: null,
@@ -40,7 +39,12 @@ describe("TopAuthorsPanel", () => {
   it("does not promise a first batch when the whole saved list was read and gave nothing", () => {
     render(
       <TopAuthorsPanel
-        summary={makeSummary({ indexed_count: 0, tail_complete: true, top_authors: [] })}
+        summary={makeSummary({
+          indexed_count: 0,
+          tail_complete: true,
+          top_authors: [],
+          last_batch_at: null,
+        })}
         disabled={false}
         togglingAuto={false}
         onSelectAuthor={() => undefined}
@@ -49,9 +53,10 @@ describe("TopAuthorsPanel", () => {
     );
     expect(screen.getByText("Instagram nie podał żadnych zapisanych postów na tym koncie.")).toBeInTheDocument();
     expect(screen.queryByText("pełny indeks")).not.toBeInTheDocument();
+    expect(screen.queryByText(/ostatnie/)).not.toBeInTheDocument();
   });
 
-  it("renders coverage, daily quota, clickable author chips, auto-index toggle, and no manual fetch button", async () => {
+  it("renders coverage, sent requests, clickable author chips, auto-index toggle, and no manual fetch button", async () => {
     const user = userEvent.setup();
     const onSelectAuthor = vi.fn();
     const onToggleAuto = vi.fn();
@@ -69,7 +74,10 @@ describe("TopAuthorsPanel", () => {
     expect(screen.getByText(/Top autorzy w zapisanych/i)).toBeInTheDocument();
     expect(screen.getByText(/300 \/ 26\s?946/)).toBeInTheDocument();
     expect(screen.getByText(/1,1%/)).toBeInTheDocument();
-    expect(screen.getByText(/6\/30/)).toBeInTheDocument();
+    // The hour depends on the time zone of the PC.
+    expect(
+      screen.getByText(/zapytania \(24 h\): 6, ostatnie 2[12]\.12, \d\d:00$/)
+    ).toBeInTheDocument();
 
     // The index has no manual fetch.
     expect(
@@ -86,13 +94,12 @@ describe("TopAuthorsPanel", () => {
     expect(onToggleAuto).toHaveBeenCalledWith(false);
   });
 
-  it("shows subtle running badge, cooldown note, and disables author selection while busy", () => {
+  it("shows the cooldown note and disables author selection while busy", () => {
     render(
       <TopAuthorsPanel
         summary={makeSummary({
-          running: true,
           cooldown_until: "2026-12-22T17:00:00Z",
-          last_error: "Limit 429 — pauza 24h.",
+          last_error: "Limit 429, pauza 24h.",
         })}
         disabled={true}
         togglingAuto={false}
@@ -101,8 +108,10 @@ describe("TopAuthorsPanel", () => {
       />
     );
 
-    expect(screen.getByText(/dociąganie w tle/i)).toBeInTheDocument();
-    expect(screen.getByText(/Limit 429 — pauza 24h\./i)).toBeInTheDocument();
+    // The hour depends on the time zone of the PC.
+    expect(
+      screen.getByText(/^Limit 429, pauza 24h\. Wznowienie indeksu: 22\.12, \d\d:00\.$/)
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /@creator_a/i })).toBeDisabled();
   });
 });

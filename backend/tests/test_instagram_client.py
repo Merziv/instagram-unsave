@@ -672,6 +672,20 @@ async def test_fetch_media_saved_status_rejects_non_boolean_has_viewer_saved() -
     assert exc.value.code == AbortCode.SCHEMA_MISSING_SAVED_FLAG
 
 
+async def test_rate_limit_sent_as_401_for_a_page_is_recognised() -> None:
+    body = {
+        "message": "Please wait a few minutes before you try again.",
+        "require_login": True,
+        "status": "fail",
+    }
+    transport = MockTransport(
+        [HttpResponse(401, {"content-type": "application/json"}, json.dumps(body), {})]
+    )
+    with pytest.raises(InstagramSafetyAbort) as exc:
+        await InstagramClient(_session(), transport=transport).verify_session()
+    assert exc.value.code == AbortCode.RATE_LIMITED
+
+
 async def test_fetch_saved_posts_page_classifies_rate_limit_and_checkpoint_aborts() -> None:
     transport = MockTransport(
         [

@@ -32,9 +32,9 @@ import {
 import { LiveProgress } from "./components/LiveProgress";
 import { ResultReport } from "./components/ResultReport";
 import { RunForm, type RunFormSubmitValues } from "./components/RunForm";
-import { SelectionView } from "./components/SelectionView";
+import { SelectionView, type Picks } from "./components/SelectionView";
 import { SessionPanel } from "./components/SessionPanel";
-import { TopAuthorsPanel } from "./components/TopAuthorsPanel";
+import { formatTimePl, TopAuthorsPanel } from "./components/TopAuthorsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type {
   AppInfo,
@@ -48,9 +48,12 @@ import type {
 } from "./types";
 
 const SAVED_INDEX_POLL_MS = 4000;
-const SAVED_INDEX_BG_MIN_MS = 150 * 60 * 1000;
-const SAVED_INDEX_BG_JITTER_MS = 60 * 60 * 1000;
+// The backend refuses a request sooner than 30 s after the last one.
+const SAVED_INDEX_BG_MIN_MS = 30 * 1000;
+const SAVED_INDEX_BG_JITTER_MS = 30 * 1000;
 const ALL_AUTHORS_LIMIT = 10_000;
+// One page of a profile brings up to 33 events at once.
+const LIVE_REPORT_DELAY_MS = 500;
 
 function getErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim()) {
@@ -80,6 +83,13 @@ function upsertRun(list: RunReport[], report: RunReport): RunReport[] {
   return [report, ...rest];
 }
 
+// Unsaving takes posts out of the list, which would move the large view to another photo.
+function hasGallery(run: RunReport): boolean {
+  const picked = run.remaining_items.length + run.unsaved_items.length;
+  const isUnsaving = run.status === "running" && picked > 0;
+  return run.review && !isUnsaving && run.remaining_items.length + run.kept_items.length > 0;
+}
+
 export default function App(): JSX.Element {
   const [profiles, setProfiles] = useState<FirefoxProfileInfo[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(true);
@@ -105,7 +115,7 @@ export default function App(): JSX.Element {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [startingUnsave, setStartingUnsave] = useState(false);
   // Picked items by run, so the choice survives leaving the picker.
-  const [picks, setPicks] = useState<Record<string, string[]>>({});
+  const [picks, setPicks] = useState<Record<string, Picks>>({});
   const [authorHints, setAuthorHints] = useState<SavedAuthorStat[]>([]);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -124,6 +134,7 @@ export default function App(): JSX.Element {
   const sessionCheckSeqRef = useRef(0);
   const targetInputRef = useRef<HTMLInputElement | null>(null);
   const sessionUserIdRef = useRef<string | null>(null);
+  const galleryRunIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     sessionUserIdRef.current = session?.valid ? (session.user_id ?? null) : null;
@@ -136,10 +147,39 @@ export default function App(): JSX.Element {
     }
   }, []);
 
+  const replaceRun = useCallback((fresh: RunReport) => {
+    const replace = (run: RunReport) =>
+      run.run_id === fresh.run_id &&
+      // An answer from the middle of a scan can come after its final report.
+      (run.status === "running" || fresh.status !== "running")
+        ? fresh
+        : run;
+    setRuns((prev) => prev.map(replace));
+    setSelectedReport((prev) => prev && replace(prev));
+  }, []);
+
+  const reloadSavedIndex = useCallback(() => {
+    const viewerId = sessionUserIdRef.current;
+    if (!viewerId) {
+      return;
+    }
+    void Promise.resolve(getSavedIndex(viewerId))
+      .then((refreshed) => {
+        if (mountedRef.current && sessionUserIdRef.current === viewerId) {
+          setSavedIndex(refreshed);
+        }
+      })
+      .catch(() => {
+        // The panel keeps its old numbers.
+      });
+  }, []);
+
   const attachToRun = useCallback(
     (run: RunReport) => {
       closeStream();
       setActiveRun(run);
+      setSelectedReport(run);
+      setPickerOpen(false);
       setLiveEvent(null);
       setStopping(false);
       setActionError(null);
@@ -149,21 +189,15 @@ export default function App(): JSX.Element {
         setActiveRun(null);
         setLiveEvent(null);
         setStopping(false);
-        setSelectedReport(finalReport);
-        setPickerOpen(finalReport.phase === "review");
-        setRuns((prev) => upsertRun(prev, finalReport));
-        const currentViewerId = sessionUserIdRef.current;
-        if (currentViewerId) {
-          void Promise.resolve(getSavedIndex(currentViewerId))
-            .then((refreshed) => {
-              if (mountedRef.current && sessionUserIdRef.current === currentViewerId) {
-                setSavedIndex(refreshed);
-              }
-            })
-            .catch(() => {
-              // The panel keeps its old numbers.
-            });
+        const galleryRunId = galleryRunIdRef.current;
+        if (!galleryRunId) {
+          setPickerOpen(finalReport.phase === "review");
         }
+        if (!galleryRunId || galleryRunId === finalReport.run_id) {
+          setSelectedReport(finalReport);
+        }
+        setRuns((prev) => upsertRun(prev, finalReport));
+        reloadSavedIndex();
       };
 
       const unsubscribe = subscribeRunEvents(
@@ -199,7 +233,7 @@ export default function App(): JSX.Element {
 
       unsubscribeRef.current = unsubscribe;
     },
-    [closeStream]
+    [closeStream, reloadSavedIndex]
   );
 
   const runUpdateCheck = useCallback(async (manual: boolean) => {
@@ -437,7 +471,37 @@ export default function App(): JSX.Element {
     };
   }, [savedIndex?.running, session?.user_id, session?.valid]);
 
-  // The next batch of the index starts after a random 2.5 to 3.5 h.
+  const activeRunId = activeRun?.run_id;
+  useEffect(() => {
+    if (!activeRunId || !liveEvent) {
+      return;
+    }
+    let outdated = false;
+    const timerId = window.setTimeout(() => {
+      getRun(activeRunId)
+        .then((latest) => {
+          if (!outdated) {
+            replaceRun(latest);
+          }
+        })
+        .catch(() => {
+          // The next event tries again.
+        });
+    }, LIVE_REPORT_DELAY_MS);
+
+    return () => {
+      outdated = true;
+      window.clearTimeout(timerId);
+    };
+  }, [
+    activeRunId,
+    liveEvent?.phase,
+    liveEvent?.detected_saved,
+    liveEvent?.unsaved_count,
+    liveEvent?.failed_count,
+    replaceRun,
+  ]);
+
   useEffect(() => {
     const viewerId = session?.valid ? (session.user_id ?? null) : null;
     if (
@@ -508,6 +572,18 @@ export default function App(): JSX.Element {
     updateRestarting,
     updatingApp,
   ]);
+
+  const scanPausedUntil = savedIndex?.scan_paused_until ?? null;
+  useEffect(() => {
+    if (!scanPausedUntil) {
+      return;
+    }
+    const timerId = window.setTimeout(
+      () => setSavedIndex((prev) => prev && { ...prev, scan_paused_until: null }),
+      Date.parse(scanPausedUntil) - Date.now()
+    );
+    return () => window.clearTimeout(timerId);
+  }, [scanPausedUntil]);
 
   const handleProfileChange = (profileName: string) => {
     sessionCheckSeqRef.current += 1;
@@ -678,7 +754,6 @@ export default function App(): JSX.Element {
         selectedContainer || null
       );
       setPicks(({ [runId]: _started, ...rest }) => rest);
-      setPickerOpen(false);
       setRuns((prev) => upsertRun(prev, started));
       attachToRun(started);
     } catch (error) {
@@ -691,15 +766,18 @@ export default function App(): JSX.Element {
   };
 
   const handleRefreshLinks = async (runId: string, mediaPk: string) => {
-    const fresh = await refreshLinks(
-      runId,
-      mediaPk,
-      selectedProfile || null,
-      selectedContainer || null
-    );
-    const replace = (run: RunReport) => (run.run_id === runId ? fresh : run);
-    setRuns((prev) => prev.map(replace));
-    setSelectedReport((prev) => prev && replace(prev));
+    try {
+      const fresh = await refreshLinks(
+        runId,
+        mediaPk,
+        selectedProfile || null,
+        selectedContainer || null
+      );
+      replaceRun(fresh);
+    } catch (error) {
+      reloadSavedIndex();
+      throw error;
+    }
   };
 
   const handleVerifyReport = async () => {
@@ -801,10 +879,24 @@ export default function App(): JSX.Element {
   };
 
   const isBusy = activeRun !== null;
-  const showPicker = pickerOpen && selectedReport !== null && selectedReport.can_select;
+  const showPicker = pickerOpen && selectedReport !== null && hasGallery(selectedReport);
   const isUpdatingOrRestarting = updatingApp || updateRestarting;
   const controlsLocked = isBusy || isUpdatingOrRestarting;
   const sessionInvalid = session !== null && !session.valid;
+  const visibleSavedIndex =
+    session?.valid &&
+    savedIndex &&
+    savedIndex.viewer_user_id === session.user_id
+      ? savedIndex
+      : null;
+  const pauseEnd = visibleSavedIndex?.scan_paused_until
+    ? `Skanowanie i usuwanie od ${formatTimePl(visibleSavedIndex.scan_paused_until)}.`
+    : null;
+  const pauseNote =
+    pauseEnd &&
+    `Instagram ${
+      visibleSavedIndex?.scan_blocked ? "zablokował działania" : "ograniczył zapytania"
+    } tego konta. ${pauseEnd}`;
   const scanOwnerId = selectedReport?.viewer_user_id;
   const accountNote =
     session?.valid && session.user_id && scanOwnerId && scanOwnerId !== session.user_id
@@ -812,6 +904,16 @@ export default function App(): JSX.Element {
           selectedReport.viewer_username ? `@${selectedReport.viewer_username}` : scanOwnerId
         }. Aby usuwać, weryfikować lub odświeżać linki, przełącz się na nie i kliknij „Sprawdź sesję”.`
       : null;
+  const lockNote =
+    accountNote ??
+    pauseNote ??
+    (isBusy
+      ? "Usuwać i odświeżać linki można po zakończeniu trwającej operacji."
+      : selectedReport?.can_select
+        ? null
+        : selectedReport?.resumable
+          ? "Skan nie doszedł do końca. Aby usuwać lub odświeżać linki, wznów go."
+          : selectedReport?.abort_reason);
   const isUpdateDismissed =
     updateCheck?.status === "update_available" &&
     updateCheck.latest_version !== null &&
@@ -819,16 +921,51 @@ export default function App(): JSX.Element {
   const isErrorDismissed = updateCheck?.status === "error" && errorDismissed;
   const visibleUpdateCheck =
     isUpdateDismissed || isErrorDismissed ? null : updateCheck;
-  const visibleSavedIndex =
-    session?.valid &&
-    savedIndex &&
-    savedIndex.viewer_user_id === session.user_id
-      ? savedIndex
-      : null;
   const displaySavedTotal =
     session?.valid
       ? visibleSavedIndex?.total_saved_count ?? session.saved_total_count ?? null
       : null;
+
+  useEffect(() => {
+    galleryRunIdRef.current = showPicker ? selectedReport.run_id : null;
+  }, [selectedReport, showPicker]);
+
+  const openGallery = (run: RunReport) => {
+    setActionError(null);
+    setSelectedReport(run);
+    setPickerOpen(true);
+  };
+  const activeReport = runs.find((run) => run.run_id === activeRunId);
+
+  const liveProgress = activeRun && (
+    <LiveProgress
+      targetUsername={activeRun.target_username}
+      phase={liveEvent?.phase ?? activeRun.phase}
+      message={liveEvent?.message ?? ""}
+      scannedPosts={liveEvent?.scanned_posts ?? activeRun.scanned_posts}
+      scannedReels={liveEvent?.scanned_reels ?? activeRun.scanned_reels}
+      detectedSaved={
+        liveEvent?.detected_saved ?? activeRun.initial_saved.total
+      }
+      unsavedCount={
+        liveEvent?.unsaved_count ?? activeRun.unsaved_items.length
+      }
+      failedCount={
+        liveEvent?.failed_count ??
+        activeRun.remaining_items.filter(
+          (item) => item.status !== "detected_not_attempted"
+        ).length
+      }
+      cooldownSeconds={liveEvent?.cooldown_seconds ?? null}
+      stopping={stopping}
+      onStop={() => void handleStopRun()}
+      onOpenGallery={
+        activeReport && hasGallery(activeReport) && !showPicker
+          ? () => openGallery(activeReport)
+          : undefined
+      }
+    />
+  );
 
   return (
     <div className="desktop-app" onClick={handlePostLink} onAuxClick={handlePostLink}>
@@ -901,15 +1038,18 @@ export default function App(): JSX.Element {
         <SelectionView
           key={selectedReport.run_id}
           report={selectedReport}
-          selected={
-            picks[selectedReport.run_id] ??
-            selectedReport.remaining_items.map((item) => item.media_pk)
+          picks={
+            picks[selectedReport.run_id] ?? {
+              pks: selectedReport.remaining_items.map((item) => item.media_pk),
+              kinds: [],
+            }
           }
-          busy={controlsLocked || startingUnsave}
+          busy={isUpdatingOrRestarting || startingUnsave}
           error={actionError}
-          accountNote={accountNote}
-          onSelectedChange={(mediaPks) =>
-            setPicks((prev) => ({ ...prev, [selectedReport.run_id]: mediaPks }))
+          lockNote={lockNote}
+          liveProgress={liveProgress}
+          onPicksChange={(next) =>
+            setPicks((prev) => ({ ...prev, [selectedReport.run_id]: next }))
           }
           onBack={() => {
             setPickerOpen(false);
@@ -956,6 +1096,7 @@ export default function App(): JSX.Element {
             <RunForm
               disabled={controlsLocked}
               sessionInvalid={sessionInvalid}
+              pauseNote={pauseNote}
               submitError={submitError}
               targetUsername={targetUsername}
               onTargetUsernameChange={setTargetUsername}
@@ -982,30 +1123,7 @@ export default function App(): JSX.Element {
             </div>
           )}
 
-          {activeRun && (
-            <LiveProgress
-              targetUsername={activeRun.target_username}
-              phase={liveEvent?.phase ?? activeRun.phase}
-              message={liveEvent?.message ?? ""}
-              scannedPosts={liveEvent?.scanned_posts ?? activeRun.scanned_posts}
-              scannedReels={liveEvent?.scanned_reels ?? activeRun.scanned_reels}
-              detectedSaved={
-                liveEvent?.detected_saved ?? activeRun.initial_saved.total
-              }
-              unsavedCount={
-                liveEvent?.unsaved_count ?? activeRun.unsaved_items.length
-              }
-              failedCount={
-                liveEvent?.failed_count ??
-                activeRun.remaining_items.filter(
-                  (item) => item.status !== "detected_not_attempted"
-                ).length
-              }
-              cooldownSeconds={liveEvent?.cooldown_seconds ?? null}
-              stopping={stopping}
-              onStop={() => void handleStopRun()}
-            />
-          )}
+          {!showPicker && liveProgress}
 
           {runs.length > 0 && (
             <section className="history-strip" aria-label="Ostatnie operacje">
@@ -1084,13 +1202,14 @@ export default function App(): JSX.Element {
             <ResultReport
               report={selectedReport}
               busy={controlsLocked}
-              accountNote={accountNote}
+              lockNote={accountNote ?? pauseEnd}
               onResume={() => void handleResumeReport()}
               onVerify={() => void handleVerifyReport()}
-              onSelect={() => {
-                setActionError(null);
-                setPickerOpen(true);
-              }}
+              onSelect={
+                hasGallery(selectedReport) && selectedReport.status !== "running"
+                  ? () => openGallery(selectedReport)
+                  : undefined
+              }
             />
           )}
 

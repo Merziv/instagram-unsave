@@ -85,9 +85,10 @@ export interface SavedIndexSummary {
   running: boolean;
   tail_complete: boolean;
   requests_last_24h: number;
-  daily_limit: number;
   last_batch_at: string | null;
   cooldown_until: string | null;
+  scan_paused_until?: string | null;
+  scan_blocked?: boolean;
   last_error: string | null;
   top_authors: SavedAuthorStat[];
 }

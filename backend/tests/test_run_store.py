@@ -381,7 +381,7 @@ def test_saved_index_schema_has_no_cookie_columns_and_aggregates_top_authors(tmp
         [SavedIndexItem(media_pk="99", code="B99", kind=MediaKind.POST, author_username="other")],
     )
 
-    summary_a = store.get_saved_index_summary("viewer_a", running=False, daily_limit=30, top_limit=10)
+    summary_a = store.get_saved_index_summary("viewer_a", running=False, top_limit=10)
     assert summary_a.viewer_user_id == "viewer_a"
     assert summary_a.viewer_username == "alice"
     assert summary_a.total_saved_count == 10
@@ -440,7 +440,11 @@ def test_saved_index_requests_24h_rolling_window_and_48h_prune(tmp_path: Path):
     )
     store.record_saved_index_request("viewer_1", "tail", now_iso=now.isoformat())
 
-    assert store.count_saved_index_requests_24h("viewer_1", now_iso=now.isoformat()) == 2
+    summary = store.get_saved_index_summary("viewer_1", now_iso=now.isoformat())
+    assert summary.requests_last_24h == 2
+    last_head = store.get_last_saved_index_request_at("viewer_1", "head")
+    assert last_head == (now - timedelta(hours=2)).isoformat()
+    assert store.get_last_saved_index_request_at("viewer_2", "head") is None
 
     conn = sqlite3.connect(str(db))
     try:
@@ -494,3 +498,68 @@ def test_startup_drops_seen_media_of_runs_that_cannot_be_resumed(tmp_path: Path)
     assert store.get_seen_pks(finished) == set()
     assert store.get_seen_pks(resumable) == {"pk1"}
     assert store.get_seen_pks(crashed) == {"pk1"}
+
+
+def test_scan_pause_grows_with_each_limit_of_one_account_and_survives_a_restart(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "runs.db"
+    now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+
+    def pause_after_a_limit() -> timedelta:
+        RunStore(db).pause_account("42", AbortCode.RATE_LIMITED, now)
+        reopened = RunStore(db)
+        assert reopened.get_scan_pause("43", now) is None
+        pause = reopened.get_scan_pause("42", now)
+        assert pause is not None and not pause.blocked
+        return pause.end - now
+
+    for hours in (1, 3, 12, 24, 24):
+        pause = pause_after_a_limit()
+        assert pause == timedelta(hours=hours)
+        now += pause / 2
+        assert pause_after_a_limit() == pause / 2
+        now += pause / 2
+        assert RunStore(db).get_scan_pause("42", now) is None
+
+    now += timedelta(days=7)
+    RunStore(db).record_limit_wait("42", now + timedelta(minutes=2))
+    assert RunStore(db).get_scan_pause("42", now) == (now + timedelta(minutes=2), False)
+    assert pause_after_a_limit() == timedelta(hours=1)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        AbortCode.CHECKPOINT_REQUIRED,
+        AbortCode.CHALLENGE_REQUIRED,
+        AbortCode.SENTRY_BLOCK,
+        AbortCode.FEEDBACK_REQUIRED,
+    ],
+)
+def test_a_block_pauses_the_account_for_a_day_also_during_a_shorter_pause(
+    tmp_path: Path, code: AbortCode
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+    day = timedelta(hours=24)
+    store.pause_account("42", AbortCode.RATE_LIMITED, now)
+    now += timedelta(minutes=30)
+    store.pause_account("42", code, now)
+    assert store.get_scan_pause("42", now) == (now + day, True)
+
+    now += day
+    store.record_limit_wait("42", now + timedelta(minutes=2))
+    assert store.get_scan_pause("42", now) == (now + timedelta(minutes=2), False)
+
+    now += timedelta(days=6)
+    store.pause_account("42", AbortCode.RATE_LIMITED, now)
+    assert store.get_scan_pause("42", now) == (now + day, False)
+
+
+@pytest.mark.parametrize("code", [AbortCode.SESSION_EXPIRED, AbortCode.LOGIN_REDIRECT])
+def test_an_expired_sign_in_does_not_pause_the_account(tmp_path: Path, code: AbortCode) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+    store.pause_account("42", code, now)
+    assert store.get_scan_pause("42", now) is None

@@ -13,6 +13,15 @@ function formatNumberPl(value: number): string {
   return value.toLocaleString("pl-PL");
 }
 
+export function formatTimePl(iso: string): string {
+  return new Date(iso).toLocaleString("pl-PL", {
+    day: "numeric",
+    month: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 function formatPercentPl(value: number): string {
   return `${value.toFixed(1).replace(".", ",")}%`;
 }
@@ -39,10 +48,14 @@ export function TopAuthorsPanel({
         }`
       : `${formatNumberPl(summary.indexed_count)}`;
 
-  const statusNote = summary.cooldown_until
-    ? summary.last_error ||
-      "Wstrzymano na 24 h ze względów bezpieczeństwa konta."
-    : summary.last_error;
+  const statusNote = [
+    summary.last_error?.replace(/\.?$/, "."),
+    summary.cooldown_until &&
+      summary.auto_enabled &&
+      `Wznowienie indeksu: ${formatTimePl(summary.cooldown_until)}.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   const readButEmpty = summary.tail_complete && summary.indexed_count === 0;
 
@@ -55,29 +68,20 @@ export function TopAuthorsPanel({
       <div className="top-authors-header">
         <div className="top-authors-title-row">
           <h2 className="top-authors-title">Top autorzy w zapisanych</h2>
-          {summary.running && (
-            <span className="top-authors-live" role="status">
-              <span
-                className="status-dot status-dot-checking"
-                aria-hidden="true"
-              />
-              dociąganie w tle...
-            </span>
-          )}
-          {summary.tail_complete && !readButEmpty && !summary.running && (
+          {summary.tail_complete && !readButEmpty && (
             <span className="top-authors-complete">pełny indeks</span>
           )}
         </div>
 
         <div className="top-authors-controls">
           <span className="top-authors-meta">
-            Indeks: {coverageText} · dziś {summary.requests_last_24h}/
-            {summary.daily_limit}
+            Indeks: {coverageText} · zapytania (24 h): {summary.requests_last_24h}
+            {summary.last_batch_at && `, ostatnie ${formatTimePl(summary.last_batch_at)}`}
           </span>
           <label
             className="checkbox-row top-authors-toggle"
             htmlFor="saved-index-auto-toggle"
-            title="Czyta listę zapisanych w tle, najwyżej 30 zapytań na 24 h"
+            title="Czyta listę zapisanych w tle: 1 zapytanie (50 postów) co 30–60 s"
           >
             <input
               id="saved-index-auto-toggle"
@@ -92,7 +96,7 @@ export function TopAuthorsPanel({
       </div>
 
       {statusNote && (
-        <p className="top-authors-note" role="status">
+        <p className="pause-note" role="status">
           {statusNote}
         </p>
       )}
@@ -117,8 +121,7 @@ export function TopAuthorsPanel({
           ))}
         </ul>
       ) : (
-        readButEmpty &&
-        !summary.running && (
+        readButEmpty && (
           <p className="top-authors-empty">
             Instagram nie podał żadnych zapisanych postów na tym koncie.
           </p>

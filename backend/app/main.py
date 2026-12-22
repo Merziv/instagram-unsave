@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,7 @@ from backend.app.instagram_client import InstagramClient
 from backend.app.models import (
     FirefoxProfileInfo,
     SafetyPresetName,
+    SavedIndexPage,
     SessionCookies,
 )
 from backend.app.rate_limiter import SAFETY_PRESETS, RateGovernor
@@ -101,12 +102,18 @@ def create_app(
         if saved_index_holder:
             saved_index_holder[0].record_safety_cooldown(viewer_user_id, reason)
 
+    async def _read_new_saved_posts(
+        viewer_user_id: str, read_page: Callable[[str | None], Awaitable[SavedIndexPage]]
+    ) -> bool:
+        return await saved_index_holder[0].read_new_posts(viewer_user_id, read_page)
+
     service = UnsaveService(
         store=store,
         client_factory=resolved_client_factory,
         governor_factory=resolved_governor_factory,
         on_item_unsaved=_on_item_unsaved,
         on_account_alarm=_on_account_alarm,
+        read_new_saved_posts=_read_new_saved_posts,
     )
 
     @asynccontextmanager

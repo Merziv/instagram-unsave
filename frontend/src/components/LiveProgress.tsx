@@ -13,6 +13,7 @@ export interface LiveProgressProps {
   cooldownSeconds: number | null;
   stopping: boolean;
   onStop: () => void;
+  onOpenGallery?: () => void;
 }
 
 function getPhaseLabel(phase: RunPhase): string {
@@ -50,6 +51,7 @@ export function LiveProgress({
   cooldownSeconds,
   stopping,
   onStop,
+  onOpenGallery,
 }: LiveProgressProps): JSX.Element {
   const initialRemaining =
     cooldownSeconds != null && cooldownSeconds > 0
@@ -91,21 +93,30 @@ export function LiveProgress({
           <div className="progress-heading-row">
             <span className="live-pulse" aria-hidden="true" />
             <h2 className="stage-title">@{targetUsername}</h2>
-            <strong className="phase-pill">{getPhaseLabel(phase)}</strong>
+            {phase !== "cooldown" && (
+              <strong className="phase-pill">{getPhaseLabel(phase)}</strong>
+            )}
           </div>
           {!showCooldownBanner && message && (
             <p className="progress-message">{message}</p>
           )}
         </div>
 
-        <button
-          type="button"
-          className="btn btn-danger"
-          disabled={stopping}
-          onClick={onStop}
-        >
-          {stopping ? "Zatrzymywanie..." : "Zatrzymaj"}
-        </button>
+        <div className="report-actions">
+          {onOpenGallery && (
+            <button type="button" className="btn" onClick={onOpenGallery}>
+              Otwórz galerię
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={stopping}
+            onClick={onStop}
+          >
+            {stopping ? "Zatrzymywanie..." : "Zatrzymaj"}
+          </button>
+        </div>
       </div>
 
       {showCooldownBanner && (

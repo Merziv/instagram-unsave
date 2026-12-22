@@ -11,6 +11,7 @@ export interface RunFormSubmitValues {
 export interface RunFormProps {
   disabled: boolean;
   sessionInvalid: boolean;
+  pauseNote: string | null;
   submitError: string | null;
   targetUsername: string;
   onTargetUsernameChange: (value: string) => void;
@@ -23,6 +24,7 @@ export interface RunFormProps {
 export function RunForm({
   disabled,
   sessionInvalid,
+  pauseNote,
   submitError,
   targetUsername,
   onTargetUsernameChange,
@@ -35,13 +37,15 @@ export function RunForm({
     useState<SafetyPresetName>("conservative");
   const [verifyAfter, setVerifyAfter] = useState(true);
 
+  const isSubmitDisabled =
+    disabled || sessionInvalid || pauseNote !== null || !targetUsername.trim();
+
   const start = (review: boolean) => {
-    const trimmed = targetUsername.trim();
-    if (!trimmed || disabled || sessionInvalid) {
+    if (isSubmitDisabled) {
       return;
     }
     onStart({
-      targetUsername: trimmed,
+      targetUsername: targetUsername.trim(),
       safetyPreset,
       verifyAfter,
       review,
@@ -52,8 +56,6 @@ export function RunForm({
     event.preventDefault();
     start(false);
   };
-
-  const isSubmitDisabled = disabled || sessionInvalid || !targetUsername.trim();
 
   return (
     <section className="panel-group" aria-label="Konfiguracja skanowania">
@@ -128,7 +130,7 @@ export function RunForm({
                     ? " segmented-option-active"
                     : ""
                 }`}
-                title="120 zapytań/h, 40 usunięć/h, częste przerwy"
+                title="500 zapytań/h, 40 usunięć/h, częste przerwy"
               >
                 <input
                   type="radio"
@@ -144,7 +146,7 @@ export function RunForm({
                 className={`segmented-option${
                   safetyPreset === "balanced" ? " segmented-option-active" : ""
                 }`}
-                title="180 zapytań/h, 60 usunięć/h, dla mniejszych kont"
+                title="800 zapytań/h, 60 usunięć/h, dla mniejszych kont"
               >
                 <input
                   type="radio"
@@ -172,6 +174,12 @@ export function RunForm({
             <span>Weryfikuj wynik (read-only)</span>
           </label>
         </div>
+
+        {pauseNote && (
+          <p className="pause-note" role="status">
+            {pauseNote}
+          </p>
+        )}
 
         {submitError && (
           <div className="inline-alert inline-alert-error" role="alert">

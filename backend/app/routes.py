@@ -5,6 +5,7 @@ import re
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -58,6 +59,7 @@ from backend.app.unsave_service import (
     HourlyLimitError,
     RunAccountMismatchError,
     RunNotResumableError,
+    ScanPausedError,
     UnsaveService,
 )
 from backend.app.updater import UpdateError
@@ -373,18 +375,9 @@ async def verify_session(
         )
 
     store: RunStore = request.app.state.store
-    active_run_id = request.app.state.service.active_run_id
-    if active_run_id is not None:
-        # No request here: it would run next to the scan and outside its hourly limits.
-        viewer_id = str(session.cookies.get("ds_user_id") or "").strip()
-        owner = store.get_checkpoint(active_run_id).viewer_user_id
-        if not viewer_id or (owner and viewer_id != owner):
-            return SessionSummary(
-                valid=False,
-                profile_name=session.profile_name,
-                container=session.container,
-                error="Trwa skanowanie z innego konta. Sprawdź tę sesję po jego zakończeniu.",
-            )
+    viewer_id = str(session.cookies.get("ds_user_id") or "").strip()
+
+    def last_known_summary() -> SessionSummary:
         known = store.get_or_create_saved_index_state(viewer_id)
         return SessionSummary(
             valid=True,
@@ -394,6 +387,21 @@ async def verify_session(
             container=session.container,
             saved_total_count=known.total_saved_count,
         )
+
+    active_run_id = request.app.state.service.active_run_id
+    if active_run_id is not None:
+        # No request here: it would run next to the scan and outside its hourly limits.
+        owner = store.get_checkpoint(active_run_id).viewer_user_id
+        if not viewer_id or (owner and viewer_id != owner):
+            return SessionSummary(
+                valid=False,
+                profile_name=session.profile_name,
+                container=session.container,
+                error="Trwa skanowanie z innego konta. Sprawdź tę sesję po jego zakończeniu.",
+            )
+        return last_known_summary()
+    if store.get_scan_pause(viewer_id, datetime.now(timezone.utc)) is not None:
+        return last_known_summary()
 
     client = client_factory(session)
     saved_total_count: int | None = None
@@ -416,9 +424,9 @@ async def verify_session(
             AbortCode.SESSION_EXPIRED,
             AbortCode.LOGIN_REDIRECT,
         }:
-            request.app.state.saved_index_service.record_safety_cooldown(
-                str(session.cookies.get("ds_user_id") or ""), exc.reason
-            )
+            request.app.state.saved_index_service.record_account_alarm(viewer_id, exc)
+        if exc.code == AbortCode.RATE_LIMITED:
+            return last_known_summary()
         return SessionSummary(
             valid=False,
             profile_name=session.profile_name,
@@ -447,9 +455,9 @@ async def verify_session(
                 total_saved_count=saved_total_count,
             )
         if count_security_abort is not None and saved_index_service is not None:
-            record_cd = getattr(saved_index_service, "record_safety_cooldown", None)
-            if callable(record_cd):
-                record_cd(user_id, count_security_abort.reason)
+            record_alarm = getattr(saved_index_service, "record_account_alarm", None)
+            if callable(record_alarm):
+                record_alarm(user_id, count_security_abort)
 
     if count_security_abort is not None and count_security_abort.code in _HARD_SESSION_ABORT_CODES:
         return SessionSummary(
@@ -572,6 +580,8 @@ async def create_run(request: Request, req: RunCreateRequest) -> RunReport:
         )
     except ActiveRunConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ScanPausedError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     report = store.get_report(run_id)
     if report is None:
@@ -775,7 +785,7 @@ async def _start_existing_run_action(
         raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.") from exc
     except (ActiveRunConflictError, RunAccountMismatchError, RunNotResumableError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except HourlyLimitError as exc:
+    except (HourlyLimitError, ScanPausedError) as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except InstagramSafetyAbort as exc:
         raise HTTPException(status_code=502, detail=exc.reason) from exc

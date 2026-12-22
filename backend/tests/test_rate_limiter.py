@@ -317,6 +317,29 @@ async def test_await_or_cancel_stops_the_work_when_its_caller_is_cancelled() -> 
         ),
         (
             401,
+            {
+                "message": "Please wait a few minutes before you try again.",
+                "require_login": True,
+                "status": "fail",
+            },
+            "application/json",
+            None,
+            AbortCode.RATE_LIMITED,
+            True,
+        ),
+        (
+            401,
+            {
+                "message": "Please wait a few minutes before you try again.",
+                "checkpoint_url": "/challenge/",
+            },
+            "application/json",
+            None,
+            AbortCode.CHECKPOINT_REQUIRED,
+            False,
+        ),
+        (
+            401,
             {"message": "unauthorized"},
             "application/json",
             None,
@@ -494,9 +517,9 @@ async def test_hourly_limits_are_shared_by_all_runs_and_survive_a_restart(
         await second.wait_before_write()
 
     third = new_run_after_restart()
-    for _ in range(80):
+    for _ in range(460):
         await third.wait_before_read()
-    with pytest.raises(HourlyPause):  # request number 121: 40 writes and 80 reads came before
+    with pytest.raises(HourlyPause):  # request number 501: 40 writes and 460 reads came before
         await third.wait_before_read()
 
 

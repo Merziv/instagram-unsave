@@ -5,6 +5,7 @@ import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import TypeVar
 
 from backend.app.instagram_client import (
@@ -24,6 +25,7 @@ from backend.app.models import (
     RunStatus,
     SafetyPresetName,
     SavedIndexItem,
+    SavedIndexPage,
     SavedItemRecord,
     SessionCookies,
     VerificationReport,
@@ -78,6 +80,10 @@ class HourlyLimitError(Exception):
     pass
 
 
+class ScanPausedError(Exception):
+    pass
+
+
 class _UserCancelledError(Exception):
     pass
 
@@ -92,6 +98,7 @@ class _RunProgressState:
     unsaved_pks: set[str] = field(default_factory=set)
     failed_pks: set[str] = field(default_factory=set)
     restore_phase: RunPhase | None = None
+    index_is_complete: bool | None = None  # None: not checked in this scan yet
 
 
 def _viewer_user_id(session: SessionCookies) -> str:
@@ -128,12 +135,18 @@ class UnsaveService:
         *,
         on_item_unsaved: Callable[[str, str], None] | None = None,
         on_account_alarm: Callable[[str, str], None] | None = None,
+        read_new_saved_posts: (
+            Callable[[str, Callable[[str | None], Awaitable[SavedIndexPage]]], Awaitable[bool]] | None
+        ) = None,
+        now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self._store = store
         self._client_factory = client_factory
         self._governor_factory = governor_factory
         self._on_item_unsaved = on_item_unsaved
         self._on_account_alarm = on_account_alarm
+        self._read_new_saved_posts = read_new_saved_posts
+        self._now_fn = now_fn
         self._active_run_id: str | None = None
         self._active_task: asyncio.Task[None] | None = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -148,10 +161,17 @@ class UnsaveService:
     def has_open_stream(self) -> bool:
         return bool(self._subscribers)
 
-    def _ensure_no_active_run(self) -> None:
+    def _ensure_can_start(self, session: SessionCookies) -> None:
         if self.has_active_run():
             raise ActiveRunConflictError(
                 "Inna operacja jest już w toku. Zatrzymaj ją lub poczekaj na zakończenie."
+            )
+        pause = self._store.get_scan_pause(_viewer_user_id(session), self._now_fn())
+        if pause is not None:
+            what = "zablokował działania" if pause.blocked else "ograniczył zapytania"
+            raise ScanPausedError(
+                f"Instagram {what} tego konta. "
+                f"Skanowanie i usuwanie od {pause.end.astimezone():%d.%m, %H:%M}."
             )
 
     def _launch_task(self, run_id: str, coro: Awaitable[None]) -> None:
@@ -180,7 +200,7 @@ class UnsaveService:
         *,
         review: bool = False,
     ) -> str:
-        self._ensure_no_active_run()
+        self._ensure_can_start(session)
         run_id = self._store.create_run(
             target_username, safety_preset, verify_after, _viewer_user_id(session), review=review
         )
@@ -188,7 +208,7 @@ class UnsaveService:
         return run_id
 
     def resume_run(self, run_id: str, session: SessionCookies) -> str:
-        self._ensure_no_active_run()
+        self._ensure_can_start(session)
         report = self._store.get_report(run_id)
         if report is None:
             raise KeyError(f"Run '{run_id}' not found.")
@@ -202,7 +222,7 @@ class UnsaveService:
     def start_unsave_selected(
         self, run_id: str, media_pks: Sequence[str], session: SessionCookies
     ) -> str:
-        self._ensure_no_active_run()
+        self._ensure_can_start(session)
         report = self._store.get_report(run_id)
         if report is None:
             raise KeyError(f"Run '{run_id}' not found.")
@@ -218,7 +238,7 @@ class UnsaveService:
 
     async def refresh_links(self, run_id: str, media_pk: str, session: SessionCookies) -> None:
         """Read the photo and video links of one post again, because they expire after a few days."""
-        self._ensure_no_active_run()
+        self._ensure_can_start(session)
         report = self._store.get_report(run_id)
         if report is None:
             raise KeyError(f"Run '{run_id}' not found.")
@@ -300,7 +320,7 @@ class UnsaveService:
         return run_id
 
     def start_verify_only(self, run_id: str, session: SessionCookies) -> str:
-        self._ensure_no_active_run()
+        self._ensure_can_start(session)
         report = self._store.get_report(run_id)
         if report is None:
             raise KeyError(f"Run '{run_id}' not found.")
@@ -463,11 +483,13 @@ class UnsaveService:
 
     def _notify_account_alarm(self, viewer_user_id: str, exc: BaseException) -> None:
         if (
-            self._on_account_alarm is not None
-            and viewer_user_id
-            and isinstance(exc, InstagramSafetyAbort)
-            and exc.code in _SECURITY_ABORT_CODES
+            not viewer_user_id
+            or not isinstance(exc, InstagramSafetyAbort)
+            or exc.code not in _SECURITY_ABORT_CODES
         ):
+            return
+        self._store.pause_account(viewer_user_id, exc.code, self._now_fn())
+        if self._on_account_alarm is not None:
             self._on_account_alarm(viewer_user_id, exc.reason)
 
     def _make_cooldown_hook(
@@ -535,10 +557,25 @@ class UnsaveService:
             except InstagramSafetyAbort as exc:
                 if not exc.retryable_read or attempt >= governor.config.max_429_read_retries:
                     raise
-                await _await_or_cancel(
-                    governor.wait_for_backoff(attempt, exc.reason, on_cooldown=on_cooldown),
-                    cancel_event,
-                )
+                is_rate_limit = exc.code == AbortCode.RATE_LIMITED
+
+                async def on_wait(seconds: float, message: str) -> None:
+                    if is_rate_limit and state.viewer_user_id:
+                        # Saved before the wait, because a killed process saves nothing.
+                        self._store.record_limit_wait(
+                            state.viewer_user_id, self._now_fn() + timedelta(seconds=seconds)
+                        )
+                    await on_cooldown(seconds, message)
+
+                try:
+                    await _await_or_cancel(
+                        governor.wait_for_backoff(attempt, exc.reason, on_cooldown=on_wait),
+                        cancel_event,
+                    )
+                except _UserCancelledError:
+                    # Otherwise stopping and resuming would skip the wait.
+                    self._notify_account_alarm(state.viewer_user_id, exc)
+                    raise
                 self._restore_phase_after_cooldown(state)
                 attempt += 1
 
@@ -662,6 +699,47 @@ class UnsaveService:
         self._store.update_progress(run_id, target_user_id=profile.user_id)
         return profile.user_id
 
+    async def _index_rules_out(
+        self,
+        run_id: str,
+        item: MediaItem,
+        client: InstagramClient,
+        governor: RateGovernor,
+        cancel_event: asyncio.Event,
+        state: _RunProgressState,
+    ) -> bool:
+        """True when a complete index shows that the post is not saved."""
+        viewer_user_id = state.viewer_user_id
+        if self._read_new_saved_posts is None or not viewer_user_id:
+            return False
+        if state.index_is_complete is None:
+
+            async def read_page(cursor: str | None) -> SavedIndexPage:
+                self._emit(
+                    run_id,
+                    event_type="progress",
+                    message="Doczytywanie nowych zapisanych...",
+                    state=state,
+                )
+                return await self._call_read_with_backoff(
+                    run_id,
+                    lambda: client.fetch_saved_posts_page(cursor),
+                    governor,
+                    cancel_event,
+                    state,
+                )
+
+            state.index_is_complete = await self._read_new_saved_posts(viewer_user_id, read_page)
+            # The list must hold every saved post that this scan has already found.
+            still_saved = state.tracked_saved_pks - state.unsaved_pks
+            if still_saved - self._store.get_saved_index_known_pks(
+                viewer_user_id, list(still_saved)
+            ):
+                state.index_is_complete = False
+        return state.index_is_complete and not self._store.is_in_saved_index(
+            viewer_user_id, item.media_pk
+        )
+
     async def _scan_feed_pass(
         self,
         run_id: str,
@@ -735,7 +813,13 @@ class UnsaveService:
                                 state.scanned_posts += 1
                         continue
 
-                    if item.has_viewer_saved is None:
+                    if item.has_viewer_saved is not None:
+                        is_saved = item.has_viewer_saved
+                    elif await self._index_rules_out(
+                        run_id, item, client, governor, cancel_event, state
+                    ):
+                        is_saved = False
+                    else:
                         is_saved, media = await self._call_read_with_backoff(
                             run_id,
                             lambda code=item.code: client.fetch_media_details(code),
@@ -744,8 +828,6 @@ class UnsaveService:
                             state,
                         )
                         item = item.model_copy(update={"media": media or item.media})
-                    else:
-                        is_saved = item.has_viewer_saved
 
                     if not already_seen:
                         seen_pks.add(item.media_pk)

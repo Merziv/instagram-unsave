@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -10,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.app.instagram_client import InstagramClient, ProfileInfo
+from backend.app.instagram_client import FeedPage, InstagramClient, ProfileInfo
 from backend.app.main import create_app
 from backend.app.models import (
     AbortCode,
@@ -34,6 +35,7 @@ from backend.app.unsave_service import (
     HourlyLimitError,
     RunAccountMismatchError,
     RunNotResumableError,
+    ScanPausedError,
     UnsaveService,
 )
 from backend.tests.test_instagram_client import MockTransport, _gql_resp, _html_bootstrap
@@ -102,6 +104,25 @@ async def test_review_scan_unsaves_nothing_and_waits_for_the_choice(tmp_path: Pa
     assert report.initial_saved == CountBreakdown(total=3, posts=2, reels=1)
     assert report.current_saved == CountBreakdown(total=3, posts=2, reels=1)
     assert client.posts_fetch_calls == [None]
+
+
+async def test_report_lists_found_posts_before_the_scan_ends(tmp_path: Path) -> None:
+    client = _client()
+    store = RunStore(tmp_path / "runs.db")
+    midway: list[RunReport] = []
+    read_reels = client.fetch_reels_page
+
+    async def report_then_read(*args: object, **kwargs: object) -> FeedPage:
+        midway.extend(store.list_reports())
+        return await read_reels(*args, **kwargs)  # type: ignore[arg-type]
+
+    client.fetch_reels_page = report_then_read  # type: ignore[method-assign]
+    await _scanned(_service(store, client))
+
+    [report] = midway
+    assert report.status == RunStatus.RUNNING
+    assert _pks(report.kept_items) == ["1", "2"]
+    assert report.can_select is False
 
 
 async def test_only_selected_items_are_unsaved_and_checked_without_reading_the_profile(
@@ -204,7 +225,7 @@ async def test_resumed_review_scan_does_not_unsave_what_it_found(tmp_path: Path)
 
 async def test_stopped_second_round_does_not_show_the_first_check(tmp_path: Path) -> None:
     client = _client(
-        unsave_errors={"4": [InstagramSafetyAbort(AbortCode.RATE_LIMITED, "429", retryable_read=False)]}
+        unsave_errors={"4": [InstagramSafetyAbort(AbortCode.NETWORK_ERROR, "HTTP 500", retryable_read=False)]}
     )
     service = _service(RunStore(tmp_path / "runs.db"), client)
     scanned = await _scanned(service)
@@ -224,7 +245,7 @@ async def test_stopped_second_round_does_not_show_the_first_check(tmp_path: Path
 
 async def test_stopped_unsaving_resumes_only_the_selected_rest(tmp_path: Path) -> None:
     client = _client(
-        unsave_errors={"2": [InstagramSafetyAbort(AbortCode.RATE_LIMITED, "429", retryable_read=False)]}
+        unsave_errors={"2": [InstagramSafetyAbort(AbortCode.NETWORK_ERROR, "HTTP 500", retryable_read=False)]}
     )
     service = _service(RunStore(tmp_path / "runs.db"), client)
     scanned = await _scanned(service)
@@ -243,9 +264,51 @@ async def test_stopped_unsaving_resumes_only_the_selected_rest(tmp_path: Path) -
     assert _pks(report.kept_items) == ["4"]
 
 
+async def test_limited_account_sends_nothing_until_its_pause_ends(tmp_path: Path) -> None:
+    client = _client(
+        unsave_errors={"2": [InstagramSafetyAbort(AbortCode.RATE_LIMITED, "429", retryable_read=False)]}
+    )
+    store = RunStore(tmp_path / "runs.db")
+    now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+    users: list[str] = []
+
+    def client_for(session: SessionCookies) -> ReviewClient:
+        users.append(session.cookies["ds_user_id"])
+        return client
+
+    service = UnsaveService(store, client_for, _zero_governor, now_fn=lambda: now)  # type: ignore[arg-type]
+    run_id = (await _scanned(service)).run_id
+    service.start_unsave_selected(run_id, ["1", "2"], _session())
+    await service.wait_for_run(run_id)
+
+    now += timedelta(minutes=59)
+    users.clear()
+    before = store.list_reports()
+    preset = SafetyPresetName.CONSERVATIVE
+    for start in (
+        lambda: service.start_run("creator", _session(), preset),
+        lambda: service.resume_run(run_id, _session()),
+        lambda: service.start_unsave_selected(run_id, ["4"], _session()),
+        lambda: service.start_verify_only(run_id, _session()),
+    ):
+        with pytest.raises(ScanPausedError):
+            start()
+    with pytest.raises(ScanPausedError):
+        await service.refresh_links(run_id, "4", _session())
+    assert (users, store.list_reports()) == ([], before)
+
+    other_account = _session().model_copy(update={"cookies": {"sessionid": "x", "ds_user_id": "43"}})
+    await service.wait_for_run(service.start_run("creator", other_account, preset, review=True))
+    assert users == ["43"]
+
+    now += timedelta(minutes=1)
+    service.resume_run(run_id, _session())
+    assert (await service.wait_for_run(run_id)).status == RunStatus.SUCCESS
+
+
 async def test_new_selection_replaces_the_unfinished_one(tmp_path: Path) -> None:
     client = _client(
-        unsave_errors={"1": [InstagramSafetyAbort(AbortCode.RATE_LIMITED, "429", retryable_read=False)]}
+        unsave_errors={"1": [InstagramSafetyAbort(AbortCode.NETWORK_ERROR, "HTTP 500", retryable_read=False)]}
     )
     service = _service(RunStore(tmp_path / "runs.db"), client)
     scanned = await _scanned(service)
@@ -282,6 +345,7 @@ async def test_selection_is_refused_after_a_safety_stop_or_for_another_account(
     service.start_unsave_selected(scanned.run_id, ["1"], _session())
     blocked = await service.wait_for_run(scanned.run_id)
     assert blocked.can_select is False
+    service._now_fn = lambda: datetime.now(timezone.utc) + timedelta(days=1)
     with pytest.raises(RunNotResumableError):
         service.start_unsave_selected(scanned.run_id, ["2"], _session())
     assert client.unsave_calls == ["1"]

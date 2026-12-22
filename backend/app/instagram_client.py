@@ -22,19 +22,13 @@ from backend.app.models import (
     SavedIndexPage,
     SessionCookies,
 )
-from backend.app.rate_limiter import InstagramSafetyAbort, classify_response_error
+from backend.app.rate_limiter import BLOCK_CODES, InstagramSafetyAbort, classify_response_error
 
-_SECURITY_ABORT_CODES = frozenset(
-    {
-        AbortCode.CHECKPOINT_REQUIRED,
-        AbortCode.CHALLENGE_REQUIRED,
-        AbortCode.SENTRY_BLOCK,
-        AbortCode.FEEDBACK_REQUIRED,
-        AbortCode.SESSION_EXPIRED,
-        AbortCode.LOGIN_REDIRECT,
-        AbortCode.RATE_LIMITED,
-    }
-)
+_SECURITY_ABORT_CODES = BLOCK_CODES | {
+    AbortCode.SESSION_EXPIRED,
+    AbortCode.LOGIN_REDIRECT,
+    AbortCode.RATE_LIMITED,
+}
 
 _OP_RE = re.compile(
     r'__d\("([A-Za-z0-9_]+)_instagramRelayOperation",\[\],\(function\([^)]*\)\{[a-z]\.exports="(\d+)"\}\)'
@@ -507,13 +501,15 @@ class InstagramClient:
             if err is not None:
                 raise err
 
-        if resp.status_code == 404:
+        if resp.status_code >= 400:
             content_type = _get_header(resp.headers, "content-type") or ""
             body = _parse_json_dict(resp.text, content_type)
             if body is not None:
                 err = classify_response_error(resp.status_code, body, content_type, None)
                 if err is not None and err.code in _SECURITY_ABORT_CODES:
                     raise err
+
+        if resp.status_code == 404:
             return resp.text, None
 
         if resp.status_code == 429:

@@ -348,4 +348,22 @@ describe("ResultReport", () => {
     await userEvent.click(screen.getByRole("button", { name: "Otwórz galerię (1)" }));
     expect(onSelect).toHaveBeenCalledOnce();
   });
+
+  it("does not call found posts left behind before anything was picked", () => {
+    const found = { ...makeBaseReport().unsaved_items[0], status: "detected_not_attempted" as const };
+    render(
+      <ResultReport
+        report={makeBaseReport({
+          status: "running",
+          phase: "scanning_posts",
+          review: true,
+          unsaved_items: [],
+          kept_items: [found],
+        })}
+      />
+    );
+    expect(screen.getByText("Linki do zapisanych (1)")).toBeInTheDocument();
+    expect(screen.queryByText(/Przeskanowano/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/weryfik/i)).not.toBeInTheDocument();
+  });
 });

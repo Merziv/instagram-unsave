@@ -1,36 +1,32 @@
 from __future__ import annotations
 
 import asyncio
-import random
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from backend.app.instagram_client import _SECURITY_ABORT_CODES
 from backend.app.models import (
+    SavedIndexPage,
     SavedIndexSummary,
     SavedIndexTickResponse,
     SessionCookies,
     parse_utc_iso,
 )
 from backend.app.rate_limiter import InstagramSafetyAbort, await_or_cancel
-from backend.app.run_store import RunStore
+from backend.app.run_store import RunStore, SavedIndexStateRow
+
+PAGE_SIZE = 50
+MIN_REQUEST_GAP_SECONDS = 30.0
+NEW_POSTS_CHECK_SECONDS = 3 * 3600.0
+ERROR_PAUSE_SECONDS = 3600.0
+SAFETY_PAUSE_SECONDS = 24 * 3600.0
+# shortcut: a guess, because Instagram may count posts that its list hides. Replace after the first complete index.
+MIN_COMPLETE_COVERAGE = 95.0
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-@dataclass(frozen=True)
-class SavedIndexConfig:
-    page_count: int = 50
-    max_requests_per_batch: int = 6
-    max_requests_per_24h: int = 30
-    inter_page_delay_range: tuple[float, float] = (4.0, 7.5)
-    min_batch_gap_seconds: float = 25 * 60.0
-    safety_cooldown_seconds: float = 24 * 3600.0
-    max_head_requests_per_batch: int = 2
 
 
 class _IndexCancelledError(Exception):
@@ -45,16 +41,12 @@ class SavedIndexService:
         has_active_scan: Callable[[], bool],
         *,
         is_update_active: Callable[[], bool] | None = None,
-        config: SavedIndexConfig | None = None,
-        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._store = store
         self._client_factory = client_factory
         self._has_active_scan = has_active_scan
         self._is_update_active = is_update_active
-        self._config = config or SavedIndexConfig()
-        self._sleep_fn = sleep_fn or asyncio.sleep
         self._now_fn = now_fn or _utc_now
 
         self._active_task: asyncio.Task[None] | None = None
@@ -62,6 +54,8 @@ class SavedIndexService:
         self._cancel_event: asyncio.Event | None = None
         self._draining_tasks: set[asyncio.Task[None]] = set()
         self._tick_lock = asyncio.Lock()
+        # A list that leads back to a cursor from here would be read in circles.
+        self._read_cursors: set[str] = set()
 
     def is_running(self, viewer_user_id: str | None = None) -> bool:
         if self._active_task is None or self._active_task.done():
@@ -78,12 +72,11 @@ class SavedIndexService:
     ) -> SavedIndexSummary:
         resolved_id = viewer_user_id or self._store.get_latest_saved_index_viewer_id()
         if not resolved_id:
-            return SavedIndexSummary(daily_limit=self._config.max_requests_per_24h)
+            return SavedIndexSummary()
         now = self._now_fn()
         summary = self._store.get_saved_index_summary(
             resolved_id,
             running=self.is_running(resolved_id),
-            daily_limit=self._config.max_requests_per_24h,
             top_limit=top_limit,
             now_iso=now.isoformat(),
         )
@@ -94,6 +87,10 @@ class SavedIndexService:
             self._store.update_saved_index_state(
                 resolved_id, cooldown_until=None, last_error=None
             )
+        pause = self._store.get_scan_pause(resolved_id, now)
+        if pause is not None:
+            summary.scan_paused_until = pause.end.isoformat()
+            summary.scan_blocked = pause.blocked
         return summary
 
     async def set_auto_enabled(
@@ -104,12 +101,16 @@ class SavedIndexService:
             await self.pause_and_wait(timeout=2.0)
         return self.get_summary(viewer_user_id)
 
-    def record_safety_cooldown(self, viewer_user_id: str, reason: str) -> None:
+    def record_account_alarm(self, viewer_user_id: str, exc: InstagramSafetyAbort) -> None:
+        self._store.pause_account(viewer_user_id, exc.code, self._now_fn())
+        self.record_safety_cooldown(viewer_user_id, exc.reason)
+
+    def record_safety_cooldown(
+        self, viewer_user_id: str, reason: str, seconds: float = SAFETY_PAUSE_SECONDS
+    ) -> None:
         if not viewer_user_id:
             return
-        cooldown_until = (
-            self._now_fn() + timedelta(seconds=self._config.safety_cooldown_seconds)
-        ).isoformat()
+        cooldown_until = (self._now_fn() + timedelta(seconds=seconds)).isoformat()
         self._store.update_saved_index_state(
             viewer_user_id,
             cooldown_until=cooldown_until,
@@ -121,14 +122,14 @@ class SavedIndexService:
             return
         self._store.remove_saved_index_item(viewer_user_id, media_pk)
 
-    def _cancel_active_batch(self) -> None:
+    def _cancel_active_request(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
         if self._active_task is not None and not self._active_task.done():
             self._draining_tasks.add(self._active_task)
 
     async def pause_and_wait(self, timeout: float = 2.0) -> None:
-        self._cancel_active_batch()
+        self._cancel_active_request()
         pending = [
             t
             for t in ({self._active_task} | set(self._draining_tasks))
@@ -147,7 +148,7 @@ class SavedIndexService:
                     t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
 
-    async def wait_for_batch(self) -> None:
+    async def wait_until_idle(self) -> None:
         pending = [
             t
             for t in ({self._active_task} | set(self._draining_tasks))
@@ -200,43 +201,48 @@ class SavedIndexService:
 
             now = self._now_fn()
             cooldown_dt = parse_utc_iso(state.cooldown_until)
+            if (
+                cooldown_dt is not None and cooldown_dt > now
+            ) or self._store.get_scan_pause(viewer_user_id, now) is not None:
+                return SavedIndexTickResponse(
+                    started=False,
+                    reason="cooldown_active",
+                    summary=self.get_summary(viewer_user_id),
+                )
             if cooldown_dt is not None:
-                if cooldown_dt > now:
-                    return SavedIndexTickResponse(
-                        started=False,
-                        reason="cooldown_active",
-                        summary=self.get_summary(viewer_user_id),
-                    )
                 self._store.update_saved_index_state(
                     viewer_user_id, cooldown_until=None, last_error=None
                 )
 
-            summary_before = self.get_summary(viewer_user_id)
-            if summary_before.requests_last_24h >= self._config.max_requests_per_24h:
+            last_request_dt = parse_utc_iso(state.last_batch_at)
+            if (
+                last_request_dt is not None
+                and (now - last_request_dt).total_seconds() < MIN_REQUEST_GAP_SECONDS
+            ):
                 return SavedIndexTickResponse(
                     started=False,
-                    reason="daily_budget_reached",
-                    summary=summary_before,
+                    reason="too_soon",
+                    summary=self.get_summary(viewer_user_id),
                 )
 
-            if state.last_batch_at is not None:
-                last_batch_dt = parse_utc_iso(state.last_batch_at)
-                if last_batch_dt is not None:
-                    elapsed = (now - last_batch_dt).total_seconds()
-                    if elapsed < self._config.min_batch_gap_seconds:
-                        return SavedIndexTickResponse(
-                            started=False,
-                            reason="min_batch_gap",
-                            summary=summary_before,
-                        )
+            next_page = self._choose_next_page(state, now)
+            if next_page is None:
+                return SavedIndexTickResponse(
+                    started=False,
+                    reason="up_to_date",
+                    summary=self.get_summary(viewer_user_id),
+                )
+            part, cursor = next_page
 
             cancel_event = asyncio.Event()
             self._cancel_event = cancel_event
             self._active_viewer_id = viewer_user_id
             task = asyncio.create_task(
-                self._run_batch(
+                self._read_page(
                     viewer_user_id=viewer_user_id,
                     session=session,
+                    part=part,
+                    cursor=cursor,
                     cancel_event=cancel_event,
                 )
             )
@@ -247,207 +253,90 @@ class SavedIndexService:
                 summary=self.get_summary(viewer_user_id),
             )
 
-    async def _await_cancellable(
+    def _choose_next_page(
+        self, state: SavedIndexStateRow, now: datetime
+    ) -> tuple[str, str | None] | None:
+        read_before = state.tail_complete or state.tail_cursor is not None
+        last_check = parse_utc_iso(
+            self._store.get_last_saved_index_request_at(state.viewer_user_id, "head")
+        )
+        if read_before and (
+            last_check is None or (now - last_check).total_seconds() >= NEW_POSTS_CHECK_SECONDS
+        ):
+            return "head", None
+        if state.head_gap_cursor:
+            return "gap", state.head_gap_cursor.splitlines()[-1]
+        if not state.tail_complete:
+            return "tail", state.tail_cursor
+        return None
+
+    async def read_new_posts(
         self,
-        coro: Awaitable[Any],
-        cancel_event: asyncio.Event,
-    ) -> Any:
-        return await await_or_cancel(
-            coro,
-            cancel_event,
-            _IndexCancelledError,
-            extra_cancel_check=self._has_active_scan,
-        )
+        viewer_user_id: str,
+        read_page: Callable[[str | None], Awaitable[SavedIndexPage]],
+    ) -> bool:
+        """Bring the index up to date for a scan. False when saved posts may be missing from it."""
+        if not self._store.get_or_create_saved_index_state(viewer_user_id).tail_complete:
+            return False
+        part, cursor = "head", None
+        while True:
+            self._record_request(viewer_user_id, part)
+            try:
+                page = await read_page(cursor)
+            except InstagramSafetyAbort as exc:
+                if exc.code in _SECURITY_ABORT_CODES:
+                    raise
+                if cursor is not None and "HTTP 400" in exc.reason:
+                    self._drop_cursor(viewer_user_id)
+                return False
+            self._store_page(viewer_user_id, part, cursor, page)
+            gaps = self._gap_cursors(viewer_user_id)
+            if not gaps:
+                break
+            part, cursor = "gap", gaps[-1]
+        summary = self.get_summary(viewer_user_id)
+        return summary.tail_complete and (summary.coverage_percent or 0) >= MIN_COMPLETE_COVERAGE
 
-    def _restart_tail_in_next_batch(self, viewer_user_id: str) -> None:
-        # shortcut: re-reads pages already indexed (up to 30 a day); upgrade if cursors die often.
-        self._store.update_saved_index_state(
-            viewer_user_id,
-            tail_cursor=None,
-            last_error=(
-                "Kursor historii zapisanych przestał działać — "
-                "następna paczka zacznie od początku listy."
-            ),
-        )
+    def _record_request(self, viewer_user_id: str, part: str) -> None:
+        now_iso = self._now_fn().isoformat()
+        self._store.update_saved_index_state(viewer_user_id, last_batch_at=now_iso)
+        self._store.record_saved_index_request(viewer_user_id, part, now_iso=now_iso)
 
-    def _next_delay(self) -> float:
-        low, high = self._config.inter_page_delay_range
-        if high <= 0:
-            return 0.0
-        return random.uniform(max(0.0, low), max(low, high))
-
-    async def _run_batch(
+    async def _read_page(
         self,
         *,
         viewer_user_id: str,
         session: SessionCookies,
+        part: str,
+        cursor: str | None,
         cancel_event: asyncio.Event,
     ) -> None:
         current_task = asyncio.current_task()
         client = self._client_factory(session)
-        batch_requests = 0
         try:
-            state = self._store.get_or_create_saved_index_state(viewer_user_id)
-            now = self._now_fn()
-            requests_24h = self._store.count_saved_index_requests_24h(
-                viewer_user_id, now_iso=now.isoformat()
-            )
-            remaining_daily = max(0, self._config.max_requests_per_24h - requests_24h)
-            batch_budget = min(self._config.max_requests_per_batch, remaining_daily)
-            if batch_budget <= 0:
+            if cancel_event.is_set() or self._has_active_scan():
                 return
-
-            self._store.update_saved_index_state(
-                viewer_user_id, last_batch_at=now.isoformat()
+            # The first page of the history holds the newest posts too.
+            self._record_request(viewer_user_id, "head" if cursor is None else part)
+            page = await await_or_cancel(
+                client.fetch_saved_posts_page(max_id=cursor, count=PAGE_SIZE),
+                cancel_event,
+                _IndexCancelledError,
+                extra_cancel_check=self._has_active_scan,
             )
-
-            async def _fetch_page(max_id: str | None, endpoint: str) -> Any:
-                nonlocal batch_requests
-                if batch_requests > 0:
-                    delay = self._next_delay()
-                    if delay > 0:
-                        await self._await_cancellable(
-                            self._sleep_fn(delay), cancel_event
-                        )
-                if cancel_event.is_set() or self._has_active_scan():
-                    raise _IndexCancelledError()
-                req_now = self._now_fn()
-                self._store.record_saved_index_request(
-                    viewer_user_id, endpoint, now_iso=req_now.isoformat()
-                )
-                batch_requests += 1
-                return await self._await_cancellable(
-                    client.fetch_saved_posts_page(
-                        max_id=max_id, count=self._config.page_count
-                    ),
-                    cancel_event,
-                )
-
-            # Phase A: Head sync, only after the saved list was read before. The first batch starts the tail from page 1.
-            if self._store.has_items_from_saved_list(viewer_user_id):
-                # Phase A1: Posts saved since the last batch, from the top of the list.
-                head_cursor: str | None = None
-                head_pages = 0
-                hit_known = False
-                while (
-                    head_pages < self._config.max_head_requests_per_batch
-                    and batch_requests < batch_budget
-                ):
-                    page = await _fetch_page(head_cursor, "head")
-                    head_pages += 1
-                    candidate_pks = [item.media_pk for item in page.items]
-                    known_pks = self._store.get_saved_index_known_pks(
-                        viewer_user_id, candidate_pks
-                    )
-                    self._store.upsert_saved_index_items(viewer_user_id, page.items)
-                    if known_pks or not page.more_available or not page.next_max_id:
-                        hit_known = True
-                        break
-                    head_cursor = page.next_max_id
-
-                # With more new pages than max_head_requests_per_batch, store head_gap_cursor
-                # so that the next batch reads the pages this one leaves out.
-                # One line per burst, the newest last: a new burst must not replace an open gap.
-                state = self._store.get_or_create_saved_index_state(viewer_user_id)
-                gap_cursors = (state.head_gap_cursor or "").splitlines()
-                if not hit_known and head_cursor is not None:
-                    gap_cursors.append(head_cursor)
-                    self._store.update_saved_index_state(
-                        viewer_user_id, head_gap_cursor="\n".join(gap_cursors)
-                    )
-                else:
-                    # Phase A2: Read the gaps left by earlier batches.
-                    seen_gap_cursors = set(gap_cursors)
-                    while gap_cursors and batch_requests < batch_budget:
-                        try:
-                            page = await _fetch_page(gap_cursors[-1], "head")
-                        except InstagramSafetyAbort as exc:
-                            if exc.code in _SECURITY_ABORT_CODES or "HTTP 400" not in exc.reason:
-                                raise
-                            # shortcut: the posts in this gap stay out of the index; upgrade to
-                            # a full re-read (about 540 requests for 27k posts) if it matters.
-                            gap_cursors.pop()
-                            self._store.update_saved_index_state(
-                                viewer_user_id, head_gap_cursor="\n".join(gap_cursors) or None
-                            )
-                            continue
-                        candidate_pks = [item.media_pk for item in page.items]
-                        known_pks = self._store.get_saved_index_known_pks(
-                            viewer_user_id, candidate_pks
-                        )
-                        self._store.upsert_saved_index_items(viewer_user_id, page.items)
-                        if (
-                            known_pks
-                            or not page.more_available
-                            or not page.next_max_id
-                            or page.next_max_id in seen_gap_cursors
-                        ):
-                            gap_cursors.pop()
-                        else:
-                            gap_cursors[-1] = page.next_max_id
-                            seen_gap_cursors.add(page.next_max_id)
-                        self._store.update_saved_index_state(
-                            viewer_user_id, head_gap_cursor="\n".join(gap_cursors) or None
-                        )
-
-                if head_pages > 0:
-                    self._store.update_saved_index_state(
-                        viewer_user_id, last_error=None
-                    )
-
-            # Phase B: Older posts, from where the last batch stopped.
-            state = self._store.get_or_create_saved_index_state(viewer_user_id)
-            if not state.tail_complete:
-                tail_cursor = state.tail_cursor
-                seen_tail_cursors: set[str] = {tail_cursor} if tail_cursor else set()
-                while batch_requests < batch_budget:
-                    try:
-                        page = await _fetch_page(tail_cursor, "tail")
-                    except InstagramSafetyAbort as exc:
-                        if exc.code in _SECURITY_ABORT_CODES:
-                            raise
-                        if tail_cursor is not None and "HTTP 400" in exc.reason:
-                            self._restart_tail_in_next_batch(viewer_user_id)
-                            return
-                        raise
-
-                    self._store.upsert_saved_index_items(viewer_user_id, page.items)
-
-                    if not page.more_available or not page.next_max_id:
-                        self._store.update_saved_index_state(
-                            viewer_user_id,
-                            tail_cursor=None,
-                            tail_complete=True,
-                            last_error=None,
-                        )
-                        break
-
-                    if page.next_max_id in seen_tail_cursors:
-                        self._restart_tail_in_next_batch(viewer_user_id)
-                        break
-
-                    tail_cursor = page.next_max_id
-                    seen_tail_cursors.add(tail_cursor)
-                    self._store.update_saved_index_state(
-                        viewer_user_id,
-                        tail_cursor=tail_cursor,
-                        last_error=None,
-                    )
-
+            self._store_page(viewer_user_id, part, cursor, page)
         except (_IndexCancelledError, asyncio.CancelledError):
             pass
         except InstagramSafetyAbort as exc:
             if exc.code in _SECURITY_ABORT_CODES:
-                self.record_safety_cooldown(viewer_user_id, exc.reason)
+                self.record_account_alarm(viewer_user_id, exc)
+            elif cursor is not None and "HTTP 400" in exc.reason:
+                self._drop_cursor(viewer_user_id)
             else:
-                self._store.update_saved_index_state(
-                    viewer_user_id,
-                    last_error=exc.reason,
-                )
+                self.record_safety_cooldown(viewer_user_id, exc.reason, ERROR_PAUSE_SECONDS)
         except Exception as exc:
-            self._store.update_saved_index_state(
-                viewer_user_id,
-                last_error=f"Błąd indeksowania zapisanych: {exc}",
+            self.record_safety_cooldown(
+                viewer_user_id, f"Błąd indeksowania zapisanych: {exc}", ERROR_PAUSE_SECONDS
             )
         finally:
             try:
@@ -461,3 +350,56 @@ class SavedIndexService:
                     self._active_viewer_id = None
                     self._active_task = None
                     self._cancel_event = None
+
+    def _store_page(
+        self, viewer_user_id: str, part: str, cursor: str | None, page: SavedIndexPage
+    ) -> None:
+        known_pks = self._store.get_saved_index_known_pks(
+            viewer_user_id, [item.media_pk for item in page.items]
+        )
+        self._store.upsert_saved_index_items(viewer_user_id, page.items)
+        if cursor is not None:
+            self._read_cursors.add(cursor)
+        next_cursor = page.next_max_id if page.more_available else None
+        goes_back = next_cursor in self._read_cursors
+
+        if part == "tail":
+            if goes_back:
+                self._drop_cursor(viewer_user_id)
+                return
+            self._store.update_saved_index_state(
+                viewer_user_id,
+                tail_cursor=next_cursor,
+                tail_complete=next_cursor is None,
+                last_error=None,
+            )
+            return
+
+        # One line per burst of new posts, the newest last: a new burst must not replace an open gap.
+        gaps = self._gap_cursors(viewer_user_id)
+        if part == "gap":
+            gaps.pop()
+        if next_cursor and not known_pks:
+            if goes_back:
+                self._drop_cursor(viewer_user_id)
+                return
+            gaps.append(next_cursor)
+        self._store.update_saved_index_state(
+            viewer_user_id, head_gap_cursor="\n".join(gaps) or None, last_error=None
+        )
+
+    def _gap_cursors(self, viewer_user_id: str) -> list[str]:
+        state = self._store.get_or_create_saved_index_state(viewer_user_id)
+        return (state.head_gap_cursor or "").splitlines()
+
+    def _drop_cursor(self, viewer_user_id: str) -> None:
+        # shortcut: re-reads pages already indexed (about 540 for 27k posts). Upgrade if cursors die often.
+        self._read_cursors.clear()
+        self._store.update_saved_index_state(
+            viewer_user_id, head_gap_cursor=None, tail_cursor=None, tail_complete=False
+        )
+        self.record_safety_cooldown(
+            viewer_user_id,
+            "Instagram nie podał dalszej części zapisanych. Indeks zacznie od początku.",
+            ERROR_PAUSE_SECONDS,
+        )

@@ -18,10 +18,12 @@ from backend.app.models import (
     MediaItem,
     MediaKind,
     SafetyPresetName,
+    SavedIndexPage,
     SessionCookies,
 )
 from backend.app.rate_limiter import InstagramSafetyAbort, RateGovernor, SafetyConfig
 from backend.app.routes import normalize_instagram_username
+from backend.app.run_store import RunStore
 
 
 def _zero_delay_governor(_preset: SafetyPresetName) -> RateGovernor:
@@ -135,8 +137,8 @@ class FakeStatefulClient:
         if self.fail_unsave_once_pk == media_pk:
             self.fail_unsave_once_pk = None
             raise InstagramSafetyAbort(
-                AbortCode.RATE_LIMITED,
-                "Rate limit test",
+                AbortCode.NETWORK_ERROR,
+                "HTTP 500 test",
                 retryable_read=True,
             )
         self.unsaved_calls.append(media_pk)
@@ -617,7 +619,7 @@ def test_session_verify_populates_saved_total_count_and_survives_count_failure(
 
 def test_saved_index_endpoints_settings_tick_and_csrf_protection(tmp_path: Path) -> None:
     from backend.app.models import SavedIndexItem, SavedIndexPage
-    from backend.app.saved_index_service import SavedIndexConfig, SavedIndexService
+    from backend.app.saved_index_service import SavedIndexService
 
     class SavedFeedClient(FakeStatefulClient):
         async def fetch_saved_total_count(self) -> int | None:
@@ -650,15 +652,10 @@ def test_saved_index_endpoints_settings_tick_and_csrf_protection(tmp_path: Path)
     db_path = tmp_path / "runs.db"
     store = RunStore(db_path)
 
-    async def _noop_sleep(_s: float) -> None:
-        return None
-
     saved_svc = SavedIndexService(
         store=store,
         client_factory=lambda _s: SavedFeedClient({"pk_post_1": False, "pk_reel_1": False}),
         has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_noop_sleep,
     )
 
     app = create_app(
@@ -689,7 +686,7 @@ def test_saved_index_endpoints_settings_tick_and_csrf_protection(tmp_path: Path)
             == 403
         )
 
-        # Verify session seeds total_saved_count=100, then tick runs background batch.
+        # Verify session seeds total_saved_count=100, then a tick reads a page in the background.
         assert client.post("/api/session/verify", json={}).status_code == 200
         tick_resp = client.post("/api/saved-index/tick", json={})
         assert tick_resp.status_code == 200
@@ -824,6 +821,7 @@ def test_session_verify_handles_security_abort_from_saved_count_with_cooldown(
         assert tick.status_code == 200
         assert tick.json()["started"] is False
         assert tick.json()["reason"] == "cooldown_active"
+        assert tick.json()["summary"]["scan_paused_until"] is not None
 
     app_cp = create_app(
         db_path=tmp_path / "runs_cp.db",
@@ -860,6 +858,33 @@ def test_create_run_returns_409_while_update_is_staged(tmp_path: Path) -> None:
         assert "aktualizacji" in resp.json()["detail"].lower()
 
 
+def test_scan_skips_the_question_about_a_reel_missing_from_a_complete_index(tmp_path: Path) -> None:
+    class ReelsClient(FakeStatefulClient):
+        async def fetch_saved_posts_page(
+            self, max_id: str | None = None, *, count: int = 50
+        ) -> SavedIndexPage:
+            return SavedIndexPage(items=[], next_max_id=None, more_available=False)
+
+        async def fetch_media_details(self, code: str) -> None:
+            raise AssertionError(code)
+
+    db = tmp_path / "runs.db"
+    RunStore(db).update_saved_index_state("99", tail_complete=True, total_saved_count=0)
+    app = create_app(
+        db_path=db,
+        profile_lister=lambda: [],
+        cookie_extractor=_secret_session,
+        client_factory=lambda _s: ReelsClient({"pk_post_1": False, "pk_reel_1": None}),
+        governor_factory=_zero_delay_governor,
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+    with TestClient(app) as client:
+        run = client.post("/api/runs", json={"target_username": "creator", "verify_after": False})
+        done = _parse_sse_events(client.get(f"/api/runs/{run.json()['run_id']}/events").text)[-1]
+    report = done["report"]
+    assert (report["status"], report["scanned_reels"]) == ("success", 1)
+
+
 @pytest.mark.parametrize("failing_call", [1, 2], ids=["during_scan", "during_verification"])
 def test_account_alarm_in_run_pauses_background_index(tmp_path: Path, failing_call: int) -> None:
     class AlarmClient(FakeStatefulClient):
@@ -889,6 +914,9 @@ def test_account_alarm_in_run_pauses_background_index(tmp_path: Path, failing_ca
         tick = client.post("/api/saved-index/tick", json={}).json()
         assert tick["started"] is False
         assert tick["reason"] == "cooldown_active"
+
+        refused = client.post("/api/runs", json={"target_username": "creator"})
+        assert (refused.status_code, "zablokował" in refused.json()["detail"]) == (429, True)
 
 
 @pytest.mark.parametrize("action", ["resume", "verify"])
@@ -949,11 +977,71 @@ def test_account_alarm_in_session_check_pauses_background_index(
         governor_factory=_zero_delay_governor,
         frontend_dist_dir=tmp_path / "no_dist",
     )
+    is_limit = code == AbortCode.RATE_LIMITED
     with TestClient(app) as client:
-        assert client.post("/api/session/verify", json={}).json()["valid"] is False
+        session = client.post("/api/session/verify", json={}).json()
+        assert (session["valid"], session["error"]) == ((True, None) if is_limit else (False, "alarm"))
 
         tick = client.post("/api/saved-index/tick", json={}).json()
         assert tick["reason"] == ("cooldown_active" if index_paused else None)
+        assert (tick["summary"]["scan_paused_until"] is not None) == index_paused
+        assert tick["summary"]["scan_blocked"] == (index_paused and not is_limit)
+
+
+def test_pause_of_a_limited_account_survives_a_restart_and_a_session_switch(tmp_path: Path) -> None:
+    users: list[str] = []
+
+    class LimitedClient(FakeStatefulClient):
+        async def fetch_posts_page(
+            self, user_id: str, max_id: str | None = None, count: int = 33
+        ) -> FeedPage:
+            raise InstagramSafetyAbort(AbortCode.RATE_LIMITED, "HTTP 429", retryable_read=True)
+
+    def _session_per_container(profile: str | None, container: str | None) -> SessionCookies:
+        session = _secret_session(profile, container)
+        if container == "Other":
+            session.cookies["ds_user_id"] = "77"
+        return session
+
+    def _client_factory(session: SessionCookies) -> LimitedClient:
+        users.append(session.cookies["ds_user_id"])
+        return LimitedClient({})
+
+    def start_app() -> TestClient:
+        return TestClient(
+            create_app(
+                db_path=tmp_path / "runs.db",
+                profile_lister=lambda: [],
+                cookie_extractor=_session_per_container,
+                client_factory=_client_factory,
+                governor_factory=_zero_delay_governor,
+                frontend_dist_dir=tmp_path / "no_dist",
+            )
+        )
+
+    with start_app() as client:
+        run_id = client.post("/api/runs", json={"target_username": "creator"}).json()["run_id"]
+        client.get(f"/api/runs/{run_id}/events")
+        tick = client.post("/api/saved-index/tick", json={}).json()
+        assert tick["reason"] == "cooldown_active"
+
+    users.clear()
+    with start_app() as client:
+        for container in (None, "Same account"):
+            refused = client.post(
+                "/api/runs", json={"target_username": "creator", "container": container}
+            )
+            assert (refused.status_code, "ograniczył" in refused.json()["detail"]) == (429, True)
+            session = client.post("/api/session/verify", json={"container": container}).json()
+            assert (session["valid"], session["user_id"]) == (True, "99")
+        assert client.post(f"/api/runs/{run_id}/resume", json={}).status_code == 429
+        assert client.get("/api/saved-index?viewer_user_id=99").json()["scan_paused_until"]
+        assert users == []
+
+        other = client.post("/api/runs", json={"target_username": "creator", "container": "Other"})
+        assert other.status_code == 201
+        client.get(f"/api/runs/{other.json()['run_id']}/events")
+    assert users == ["77"]
 
 
 @pytest.mark.parametrize("owner_known", [True, False])

@@ -180,7 +180,6 @@ beforeEach(() => {
     running: false,
     tail_complete: false,
     requests_last_24h: 0,
-    daily_limit: 30,
     last_batch_at: null,
     cooldown_until: null,
     last_error: null,
@@ -198,7 +197,6 @@ beforeEach(() => {
     running: false,
     tail_complete: false,
     requests_last_24h: 0,
-    daily_limit: 30,
     last_batch_at: null,
     cooldown_until: null,
     last_error: null,
@@ -206,11 +204,12 @@ beforeEach(() => {
   }));
   mockedApi.triggerSavedIndexTick.mockResolvedValue({
     started: false,
-    reason: "min_batch_gap",
+    reason: "too_soon",
     summary: null,
   });
   mockedApi.cancelSavedIndex.mockResolvedValue({ cancelled: true });
   mockedApi.listRuns.mockResolvedValue([]);
+  mockedApi.getRun.mockResolvedValue(makeRunningReport());
 });
 
 afterEach(() => {
@@ -317,6 +316,7 @@ describe("App", () => {
       });
     });
 
+    expect(screen.getAllByText(/^Przerwa bezpieczeństwa(?! po)/)).toHaveLength(1);
     const cooldownBanner = screen.getByTestId("cooldown-banner");
     expect(within(cooldownBanner).getByText(/28\s*s/i)).toBeInTheDocument();
     expect(
@@ -692,7 +692,6 @@ describe("App", () => {
       running: false,
       tail_complete: false,
       requests_last_24h: 6,
-      daily_limit: 30,
       last_batch_at: "2026-12-21T17:00:00Z",
       cooldown_until: null,
       last_error: null,
@@ -700,7 +699,7 @@ describe("App", () => {
     });
     mockedApi.triggerSavedIndexTick.mockResolvedValue({
       started: false,
-      reason: "min_batch_gap",
+      reason: "too_soon",
       summary: null,
     });
 
@@ -719,6 +718,18 @@ describe("App", () => {
     const authorBtn = await screen.findByRole("button", { name: /@creator_top/i });
     await user.click(authorBtn);
     expect(screen.getByLabelText(/Konto docelowe/i)).toHaveValue("creator_top");
+  });
+
+  it("asks for the next page of the index after a random 30 to 60 seconds", async () => {
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    render(<App />);
+    await screen.findByTestId("session-valid");
+    await waitFor(() =>
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 45 * 1000)
+    );
+    setTimeoutSpy.mockRestore();
+    randomSpy.mockRestore();
   });
 
   it("clears previous account saved index when switching Firefox profile", async () => {
@@ -758,7 +769,6 @@ describe("App", () => {
       running: false,
       tail_complete: false,
       requests_last_24h: 1,
-      daily_limit: 30,
       last_batch_at: null,
       cooldown_until: null,
       last_error: null,
@@ -811,7 +821,6 @@ describe("App", () => {
           running: false,
           tail_complete: false,
           requests_last_24h: 1,
-          daily_limit: 30,
           last_batch_at: null,
           cooldown_until: null,
           last_error: null,
@@ -841,7 +850,6 @@ describe("App", () => {
         running: false,
         tail_complete: false,
         requests_last_24h: 1,
-        daily_limit: 30,
         last_batch_at: null,
         cooldown_until: null,
         last_error: null,
@@ -967,6 +975,7 @@ describe("App", () => {
     const user = userEvent.setup();
     mockedApi.listRuns.mockResolvedValue([
       makeSuccessReport({
+        review: true,
         can_select: true,
         kept_items: [
           {
@@ -1003,6 +1012,7 @@ describe("App", () => {
     const scan = (thumbnail: string | null) =>
       makeSuccessReport({
         run_id: "run-b",
+        review: true,
         can_select: true,
         kept_items: [
           {
@@ -1123,6 +1133,256 @@ describe("App", () => {
     expectEnabled("Usuń zaznaczone (1)", !shown);
     expectEnabled("Usuń wszystkie (1)", !shown);
     expectEnabled("Pobierz zaznaczone (1)", true);
+  });
+
+  describe("after Instagram limited the account", () => {
+    const pausedUntil = () => new Date(Date.now() + 3_600_000).toISOString();
+    const note = /Instagram ograniczył zapytania tego konta/;
+    const scan = makeRunningReport({
+      status: "failed",
+      phase: "aborted",
+      review: true,
+      can_select: true,
+      resumable: true,
+      viewer_user_id: "99",
+      unsaved_items: makeSuccessReport().unsaved_items,
+      remaining_items: [
+        {
+          media_pk: "7",
+          code: "C7",
+          kind: "post",
+          url: "https://www.instagram.com/p/C7/",
+          initial_saved: true,
+          current_saved: true,
+          status: "detected_not_attempted",
+          error_reason: null,
+        },
+      ],
+    });
+    const button = (name: string) => screen.getByRole("button", { name });
+    const locked = [
+      "Skanuj i wybierz",
+      "Rozpocznij usuwanie",
+      "Wznów od punktu zatrzymania",
+      "Zweryfikuj ponownie (read-only)",
+    ];
+
+    beforeEach(() => {
+      mockedApi.listRuns.mockResolvedValue([scan]);
+      mockedApi.estimateUnsave.mockResolvedValue({ seconds: 20 });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("locks everything that asks Instagram and unlocks it when the pause ends", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const index = await mockedApi.getSavedIndex("99");
+      mockedApi.getSavedIndex.mockResolvedValue({ ...index, scan_paused_until: pausedUntil() });
+      render(<App />);
+      fireEvent.change(await screen.findByLabelText(/Konto docelowe/i), {
+        target: { value: "creator" },
+      });
+
+      expect((await screen.findAllByText(note)).length).toBeGreaterThan(0);
+      locked.forEach((name) => expect(button(name)).toBeDisabled());
+
+      await act(() => vi.advanceTimersByTimeAsync(3_600_000));
+      expect(screen.queryByText(note)).not.toBeInTheDocument();
+      locked.forEach((name) => expect(button(name)).toBeEnabled());
+    });
+
+    it("says so when Instagram blocked the account", async () => {
+      const index = await mockedApi.getSavedIndex("99");
+      mockedApi.getSavedIndex.mockResolvedValue({
+        ...index,
+        scan_paused_until: pausedUntil(),
+        scan_blocked: true,
+      });
+      render(<App />);
+
+      expect(
+        (await screen.findAllByText(/Instagram zablokował działania tego konta/)).length
+      ).toBeGreaterThan(0);
+      expect(screen.queryByText(note)).not.toBeInTheDocument();
+    });
+
+    it("locks unsaving when refreshing a link hits the limit", async () => {
+      const user = userEvent.setup();
+      const index = await mockedApi.getSavedIndex("99");
+      render(<App />);
+      await screen.findByTestId("session-valid");
+      await user.click(button("Otwórz galerię (1)"));
+      expect(button("Usuń wszystkie (1)")).toBeEnabled();
+
+      mockedApi.refreshLinks.mockRejectedValue(new Error("HTTP 429"));
+      mockedApi.getSavedIndex.mockResolvedValue({ ...index, scan_paused_until: pausedUntil() });
+      await user.click(button("Odśwież"));
+
+      const gallery = within(screen.getByRole("main", { name: "Wybór postów do usunięcia" }));
+      expect(await gallery.findByText(note)).toBeInTheDocument();
+      expect(button("Usuń wszystkie (1)")).toBeDisabled();
+      expect(button("Odśwież")).toBeDisabled();
+      expect(button("Pobierz zaznaczone (1)")).toBeEnabled();
+    });
+  });
+
+  describe("while a scan runs", () => {
+    const found = (pk: string) => ({
+      media_pk: pk,
+      code: `C${pk}`,
+      kind: "post" as const,
+      url: `https://www.instagram.com/p/C${pk}/`,
+      initial_saved: true,
+      current_saved: true,
+      status: "detected_not_attempted" as const,
+      error_reason: null,
+      thumbnail_url: null,
+    });
+    const scan = (pks: string[], overrides: Partial<RunReport> = {}) =>
+      makeRunningReport({
+        phase: "scanning_posts",
+        review: true,
+        initial_saved: { total: pks.length, posts: pks.length, reels: 0 },
+        current_saved: { total: pks.length, posts: pks.length, reels: 0 },
+        kept_items: pks.map(found),
+        ...overrides,
+      });
+    const waiting = (pks: string[]) =>
+      scan(pks, { status: "success", phase: "review", can_select: true });
+    const slow = { timeout: 3000 };
+    let emit: (event: Partial<RunEvent>) => void;
+
+    beforeEach(() => {
+      mockedApi.estimateUnsave.mockResolvedValue({ seconds: 20 });
+      mockedApi.subscribeRunEvents.mockImplementation((_id, onEvent) => {
+        emit = (event) =>
+          act(() =>
+            onEvent({
+              run_id: "run-100",
+              event_type: "item",
+              phase: "scanning_posts",
+              status: "running",
+              message: "",
+              scanned_posts: 10,
+              scanned_reels: 0,
+              detected_saved: 0,
+              unsaved_count: 0,
+              failed_count: 0,
+              cooldown_seconds: null,
+              report: null,
+              ...event,
+            })
+          );
+        return () => undefined;
+      });
+    });
+
+    it("shows the found posts at once, for viewing and downloading only", async () => {
+      const user = userEvent.setup();
+      mockedApi.listRuns.mockResolvedValue([scan([])]);
+      mockedApi.downloadPost.mockResolvedValue({ folder: "D:\\Foto\\target_user", saved: 1, skipped: 0, complete: true });
+      mockedApi.stopRun.mockResolvedValue({ stopped: true });
+      render(<App />);
+      await screen.findByText("Raport: @target_user");
+      expect(screen.queryByRole("button", { name: /Otwórz galerię/ })).not.toBeInTheDocument();
+
+      mockedApi.getRun.mockResolvedValue(scan(["1", "2"]));
+      emit({ detected_saved: 2 });
+      await user.click(await screen.findByRole("button", { name: "Otwórz galerię" }, slow));
+
+      const gallery = within(screen.getByRole("main", { name: "Wybór postów do usunięcia" }));
+      await user.click(gallery.getByRole("button", { name: /C1$/ }));
+      expect(gallery.getByRole("button", { name: "Usuń zaznaczone (1)" })).toBeDisabled();
+      expect(gallery.getByRole("button", { name: "Usuń wszystkie (2)" })).toBeDisabled();
+      expect(gallery.getAllByRole("button", { name: "Odśwież" })[0]).toBeDisabled();
+      expect(gallery.getByText(/po zakończeniu trwającej operacji/)).toBeInTheDocument();
+      await user.click(gallery.getByRole("button", { name: "Pobierz zaznaczone (1)" }));
+      expect(mockedApi.downloadPost).toHaveBeenCalledExactlyOnceWith("run-100", "1");
+
+      mockedApi.getRun.mockResolvedValue(scan(["1", "2", "3"]));
+      emit({ detected_saved: 3 });
+      expect(await gallery.findByText("Zaznaczono 1 z 3", {}, slow)).toBeInTheDocument();
+
+      await user.click(gallery.getByRole("button", { name: "Zatrzymaj" }));
+      expect(mockedApi.stopRun).toHaveBeenCalledExactlyOnceWith("run-100");
+
+      emit({ event_type: "done", phase: "review", status: "success", report: waiting(["1", "2", "3"]) });
+      expect(gallery.getByRole("button", { name: "Usuń zaznaczone (1)" })).toBeEnabled();
+      expect(gallery.getByText("Pobrane posty: 1 z 1.")).toBeInTheDocument();
+    });
+
+    it("picks new posts after select all, also those found outside the gallery", async () => {
+      const user = userEvent.setup();
+      mockedApi.listRuns.mockResolvedValue([scan(["1"])]);
+      render(<App />);
+      await user.click(await screen.findByRole("button", { name: "Otwórz galerię" }));
+      await user.click(screen.getByRole("button", { name: "Zaznacz wszystkie" }));
+      await user.click(screen.getByRole("button", { name: /Wróć/ }));
+
+      mockedApi.getRun.mockResolvedValue(scan(["1", "2"]));
+      emit({ detected_saved: 2 });
+      await screen.findByText("Linki do zapisanych (2)", {}, slow);
+      await user.click(screen.getByRole("button", { name: "Otwórz galerię" }));
+      expect(screen.getByText("Zaznaczono 2 z 2")).toBeInTheDocument();
+    });
+
+    it("keeps the final report when an answer from the middle of the scan comes late", async () => {
+      let answer: (report: RunReport) => void = () => undefined;
+      mockedApi.listRuns.mockResolvedValue([scan([])]);
+      mockedApi.getRun.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      render(<App />);
+      await screen.findByText("Raport: @target_user");
+      emit({ detected_saved: 1 });
+      await waitFor(() => expect(mockedApi.getRun).toHaveBeenCalledOnce(), slow);
+
+      emit({ event_type: "done", phase: "completed", status: "success", report: makeSuccessReport() });
+      await act(async () => answer(scan(["1"])));
+      expect(within(screen.getByLabelText("Raport operacji")).getByText("Sukces")).toBeInTheDocument();
+    });
+
+    it("does not leave the gallery of another scan when the running one ends", async () => {
+      const user = userEvent.setup();
+      mockedApi.listRuns.mockResolvedValue([
+        scan([]),
+        { ...waiting(["7"]), run_id: "run-old", target_username: "older" },
+      ]);
+      render(<App />);
+      await user.click(await screen.findByRole("button", { name: /^@older/ }));
+      await user.click(screen.getByRole("button", { name: "Otwórz galerię (1)" }));
+      emit({ event_type: "done", phase: "review", status: "success", report: waiting(["1", "2"]) });
+      const gallery = within(screen.getByRole("main", { name: "Wybór postów do usunięcia" }));
+      expect(gallery.getByRole("heading", { name: "@older" })).toBeInTheDocument();
+      expect(gallery.getByRole("button", { name: "Usuń wszystkie (1)" })).toBeEnabled();
+    });
+
+    it.each([
+      { resumable: true, reason: "Zatrzymano na żądanie.", shown: /wznów/ },
+      { resumable: false, reason: "Instagram wymaga potwierdzenia konta.", shown: /wymaga potwierdzenia/ },
+    ])("keeps the gallery open when the scan stops, resumable: $resumable", async ({ resumable, reason, shown }) => {
+      const user = userEvent.setup();
+      mockedApi.listRuns.mockResolvedValue([scan(["1"])]);
+      render(<App />);
+      await user.click(await screen.findByRole("button", { name: "Otwórz galerię" }));
+      const stopped = scan(["1"], { status: "failed", phase: "aborted", resumable, abort_reason: reason });
+      emit({ event_type: "done", phase: "aborted", status: "failed", report: stopped });
+      const gallery = within(screen.getByRole("main", { name: "Wybór postów do usunięcia" }));
+      expect(gallery.getByText(shown)).toBeInTheDocument();
+      expect(gallery.getByRole("button", { name: "Usuń wszystkie (1)" })).toBeDisabled();
+    });
+
+    it.each([
+      { step: "before the first one", left: ["1"], gone: [] },
+      { step: "after the last one", left: [], gone: makeSuccessReport().unsaved_items },
+    ])("hides the gallery while picked posts are being unsaved, $step", async ({ left, gone }) => {
+      mockedApi.listRuns.mockResolvedValue([
+        scan(["2"], { phase: "initializing", remaining_items: left.map(found), unsaved_items: gone }),
+      ]);
+      render(<App />);
+      await screen.findByText("Raport: @target_user");
+      expect(screen.queryByRole("button", { name: /Otwórz galerię/ })).not.toBeInTheDocument();
+    });
   });
 
   it("deletes a run from the history only after a confirmation", async () => {

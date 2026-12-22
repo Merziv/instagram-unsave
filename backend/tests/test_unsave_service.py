@@ -1,6 +1,8 @@
 import asyncio
 import random
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,8 @@ from backend.app.models import (
     RunPhase,
     RunStatus,
     SafetyPresetName,
+    SavedIndexItem,
+    SavedIndexPage,
     SavedItemRecord,
     SessionCookies,
     VerificationStatus,
@@ -25,6 +29,7 @@ from backend.app.run_store import RunStore
 from backend.app.unsave_service import (
     ActiveRunConflictError,
     RunNotResumableError,
+    ScanPausedError,
     UnsaveService,
 )
 
@@ -286,10 +291,12 @@ async def test_partial_success_on_mid_run_rate_limit_and_resumes_from_checkpoint
             "2": [InstagramSafetyAbort(AbortCode.RATE_LIMITED, "HTTP 429 rate limit", retryable_read=True)]
         },
     )
+    now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
     service = UnsaveService(
         store=store,
         client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
         governor_factory=_zero_governor,
+        now_fn=lambda: now,
     )
     run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=True)
     first_report = await service.wait_for_run(run_id)
@@ -304,6 +311,9 @@ async def test_partial_success_on_mid_run_rate_limit_and_resumes_from_checkpoint
 
     # Resume with the same shared state (429 error already popped)
     client.closed = False
+    with pytest.raises(ScanPausedError):
+        service.resume_run(run_id, _session())
+    now += timedelta(hours=1)
     resumed_id = service.resume_run(run_id, _session())
     assert resumed_id == run_id
     final_report = await service.wait_for_run(run_id)
@@ -556,6 +566,94 @@ async def test_read_429_retries_with_backoff_and_emits_cooldown_event(tmp_path: 
     assert events[-1].event_type == "done"
 
 
+async def test_stopping_while_a_scan_waits_out_a_rate_limit_starts_the_pause(tmp_path: Path) -> None:
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: []},
+        reel_pages={None: []},
+    )
+    waiting = asyncio.Event()
+    limited = False
+
+    async def limit(user_id: str, max_id: str | None = None, count: int = 33) -> FeedPage:
+        nonlocal limited
+        limited = True
+        raise InstagramSafetyAbort(AbortCode.RATE_LIMITED, "HTTP 429", retryable_read=True)
+
+    async def sleep(_seconds: float) -> None:
+        if limited:
+            waiting.set()
+            await asyncio.Event().wait()
+
+    client.fetch_posts_page = limit  # type: ignore[method-assign]
+    service = UnsaveService(
+        store=RunStore(tmp_path / "runs.db"),
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=lambda _p: RateGovernor(_zero_delay_config(), sleep_fn=sleep),
+    )
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE)
+    await asyncio.wait_for(waiting.wait(), 5)
+    assert service.request_stop(run_id)
+    report = await asyncio.wait_for(service.wait_for_run(run_id), 5)
+
+    assert (report.abort_code, report.resumable) == (AbortCode.USER_CANCELLED, True)
+    with pytest.raises(ScanPausedError):
+        service.resume_run(run_id, _session())
+
+
+async def test_wait_after_a_rate_limit_survives_a_killed_process(tmp_path: Path) -> None:
+    db = tmp_path / "runs.db"
+    now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: []},
+        reel_pages={None: []},
+    )
+    read_posts = client.fetch_posts_page
+    waits: list[float] = []
+    waiting = asyncio.Event()
+
+    async def limit(user_id: str, max_id: str | None = None, count: int = 33) -> FeedPage:
+        raise InstagramSafetyAbort(AbortCode.RATE_LIMITED, "HTTP 429", retryable_read=True)
+
+    async def sleep(seconds: float) -> None:
+        if seconds:
+            waits.append(seconds)
+            waiting.set()
+            await asyncio.Event().wait()
+
+    config = replace(_zero_delay_config(), backoff_base_seconds=60.0)
+    client.fetch_posts_page = limit  # type: ignore[method-assign]
+    killed = UnsaveService(
+        store=RunStore(db),
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=lambda _p: RateGovernor(config, sleep_fn=sleep),
+        now_fn=lambda: now,
+    )
+    run_id = killed.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE)
+    await asyncio.wait_for(waiting.wait(), 5)
+
+    store = RunStore(db)
+    store.recover_interrupted_runs()
+    restarted = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+        now_fn=lambda: now,
+    )
+    client.fetch_posts_page = read_posts  # type: ignore[method-assign]
+    [seconds] = waits
+    now += timedelta(seconds=seconds - 1)
+    with pytest.raises(ScanPausedError):
+        restarted.resume_run(run_id, _session())
+    now += timedelta(seconds=1)
+    restarted.resume_run(run_id, _session())
+    assert (await restarted.wait_for_run(run_id)).status == RunStatus.SUCCESS
+
+    killed.request_stop(run_id)
+    await asyncio.wait_for(killed.wait_for_run(run_id), 5)
+
+
 async def test_resolves_reels_only_unknown_saved_flag_while_skipping_shared_reels(
     tmp_path: Path,
 ) -> None:
@@ -652,8 +750,8 @@ async def test_resume_retries_reels_only_item_interrupted_during_detail_lookup(
             detail_attempts += 1
             if detail_attempts == 1:
                 raise InstagramSafetyAbort(
-                    AbortCode.RATE_LIMITED,
-                    "429 during reel detail lookup",
+                    AbortCode.NETWORK_ERROR,
+                    "HTTP 500 during reel detail lookup",
                     retryable_read=False,
                 )
             return saved_state.get(code, False)
@@ -677,7 +775,7 @@ async def test_resume_retries_reels_only_item_interrupted_during_detail_lookup(
     run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE, verify_after=True)
     first = await service.wait_for_run(run_id)
     assert first.status == RunStatus.FAILED
-    assert first.abort_code == AbortCode.RATE_LIMITED
+    assert first.abort_code == AbortCode.NETWORK_ERROR
     assert first.resumable is True
     assert "pk_only_retry" not in store.get_seen_pks(run_id)
 
@@ -716,6 +814,7 @@ async def test_non_resumable_checkpoint_abort_cannot_resume_and_stays_non_resuma
     aborted = await service.wait_for_run(run_id)
     assert aborted.resumable is False
     assert run_id not in service._tasks
+    service._now_fn = lambda: datetime.now(timezone.utc) + timedelta(days=1)
 
     with pytest.raises(RunNotResumableError):
         service.resume_run(run_id, _session())
@@ -850,6 +949,7 @@ async def test_crash_during_verification_cooldown_keeps_blocked_run_non_resumabl
     run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE)
     aborted = await service.wait_for_run(run_id)
     assert aborted.resumable is False
+    service._now_fn = lambda: datetime.now(timezone.utc) + timedelta(days=1)
 
     async def rate_limited_once(
         user_id: str, max_id: str | None = None, count: int = 33
@@ -1159,3 +1259,69 @@ async def test_page_opened_during_a_pause_gets_the_pause_with_the_time_left(
     assert first.cooldown_seconds is not None
     assert 90.0 < first.cooldown_seconds < 100.0
     assert rest[-1].event_type == "done"
+
+
+@pytest.mark.parametrize(
+    ("in_list", "complete", "asked"),
+    [
+        (["1", "3"], True, ["R3", "R5"]),  # R5 is known from an earlier scan only
+        (["1", "3"], False, ["R3", "R4", "R5"]),
+        (["3"], True, ["R3", "R4", "R5"]),  # the list misses post 1, which the grid shows as saved
+    ],
+    ids=["complete", "incomplete", "misses a saved post"],
+)
+async def test_with_a_complete_index_a_scan_asks_only_about_the_reels_in_it(
+    tmp_path: Path, in_list: list[str], complete: bool, asked: list[str]
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+
+    def indexed(pk: str) -> SavedIndexItem:
+        return SavedIndexItem(
+            media_pk=pk, code=f"R{pk}", kind=MediaKind.REEL, author_username="creator"
+        )
+
+    store.upsert_saved_index_items("42", [indexed(pk) for pk in in_list])
+    store.upsert_saved_index_items("42", [indexed("5")], from_scan=True)
+    lookups: list[str] = []
+
+    class ReelsClient(FakeInstagramClient):
+        async def fetch_saved_posts_page(self, max_id: str | None = None) -> SavedIndexPage:
+            return SavedIndexPage(items=[], next_max_id=max_id, more_available=False)
+
+        async def fetch_reels_page(
+            self, user_id: str, max_id: str | None = None, page_size: int = 12
+        ) -> FeedPage:
+            reels = [_reel(pk, None) for pk in ("3", "4", "5")]  # type: ignore[arg-type]
+            return FeedPage(items=reels, next_max_id=None, more_available=False)
+
+        async def fetch_media_saved_status(self, code: str) -> bool:
+            lookups.append(code)
+            return code == "R3"
+
+    client = ReelsClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("1", True)]},
+        reel_pages={},
+    )
+
+    async def read_new_saved_posts(
+        viewer_user_id: str, read_page: Callable[[str | None], Awaitable[SavedIndexPage]]
+    ) -> bool:
+        assert viewer_user_id == "42"
+        await read_page(None)
+        return complete
+
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+        read_new_saved_posts=read_new_saved_posts,
+    )
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE, review=True)
+    messages = [event.message async for event in service.subscribe(run_id)]
+    report = await service.wait_for_run(run_id)
+
+    assert lookups == asked
+    assert messages.count("Doczytywanie nowych zapisanych...") == 1
+    assert (report.scanned_posts, report.scanned_reels) == (1, 3)
+    assert {item.media_pk for item in report.kept_items} == {"1", "3"}

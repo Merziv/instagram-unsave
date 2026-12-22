@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as api from "../api";
-import { formatDuration, SelectionView } from "../components/SelectionView";
+import { formatDuration, SelectionView, type Picks } from "../components/SelectionView";
 import type { MediaKind, RunReport, SavedItemRecord } from "../types";
 
 vi.mock("../api", () => ({
@@ -68,25 +68,25 @@ const onRefresh = vi.fn<(mediaPk: string) => Promise<SavedItemRecord>>();
 function Harness({
   initial = [],
   kept = report.kept_items,
-  accountNote = null,
+  lockNote = null,
 }: {
   initial?: string[];
   kept?: SavedItemRecord[];
-  accountNote?: string | null;
+  lockNote?: string | null;
 }): JSX.Element {
-  const [selected, setSelected] = useState(initial);
-  const [items, setItems] = useState(kept);
+  const [picks, setPicks] = useState<Picks>({ pks: initial, kinds: [] });
+  const [refreshed, setRefreshed] = useState<Record<string, SavedItemRecord>>({});
   return (
     <SelectionView
-      report={{ ...report, kept_items: items }}
-      selected={selected}
+      report={{ ...report, kept_items: kept.map((old) => refreshed[old.media_pk] ?? old) }}
+      picks={picks}
       busy={false}
       error={null}
-      accountNote={accountNote}
-      onSelectedChange={setSelected}
+      lockNote={lockNote}
+      onPicksChange={setPicks}
       onRefreshLinks={async (mediaPk) => {
         const fresh = await onRefresh(mediaPk);
-        setItems((prev) => prev.map((old) => (old.media_pk === mediaPk ? fresh : old)));
+        setRefreshed((prev) => ({ ...prev, [mediaPk]: fresh }));
       }}
       onBack={() => undefined}
       onUnsave={onUnsave}
@@ -166,6 +166,47 @@ describe("SelectionView", () => {
     await user.click(screen.getByRole("button", { name: "Usuń wszystkie (5)" }));
     await user.click(screen.getByRole("button", { name: "Tak, usuń (5)" }));
     expect(onUnsave).toHaveBeenCalledExactlyOnceWith(["1", "2", "3", "4", "5"]);
+  });
+
+  describe("after select all during a scan", () => {
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+    function renderScan(...found: SavedItemRecord[]) {
+      const { rerender } = render(<Harness kept={found} />);
+      return (...more: SavedItemRecord[]) => {
+        found = [...found, ...more];
+        rerender(<Harness kept={found} />);
+      };
+    }
+
+    it("picks the posts found later, only of the kind that was shown", () => {
+      const find = renderScan(item("1"), item("2", "reel"));
+      click("Posty (1)");
+      click("Zaznacz wszystkie");
+      find(item("3"), item("4", "reel"));
+      click("Wszystkie (4)");
+      expect(selectedCodes()).toEqual(["C1", "C3"]);
+
+      fireEvent.click(tile("C2"));
+      find(item("5"), item("6", "reel"));
+      expect(selectedCodes()).toEqual(["C1", "C2", "C3", "C5"]);
+
+      click("Zaznacz wszystkie");
+      find(item("7"), item("8", "reel"));
+      expect(screen.getByText("Zaznaczono 8 z 8")).toBeInTheDocument();
+    });
+
+    it.each([
+      { step: "unpicking one post", change: () => fireEvent.click(tile("C1")), left: ["C2"] },
+      { step: "Odwróć", change: () => click("Odwróć"), left: [] },
+      { step: "Wyczyść", change: () => click("Wyczyść"), left: [] },
+    ])("stops picking new posts after $step", ({ change, left }) => {
+      const find = renderScan(item("1"), item("2"));
+      click("Zaznacz wszystkie");
+      change();
+      find(item("3"), item("4", "reel"));
+      expect(selectedCodes()).toEqual(left);
+    });
   });
 
   it("loads images without cookies and keeps a tile usable when its image is gone", async () => {
@@ -315,7 +356,7 @@ describe("SelectionView", () => {
   });
 
   it("does not refresh links of a scan of another account", () => {
-    render(<Harness accountNote="Skan z konta @other." />);
+    render(<Harness lockNote="Skan z konta @other." />);
     fireEvent.error(within(tile("C1")).getByRole("presentation"));
     expect(screen.getByRole("button", { name: "Odśwież" })).toBeDisabled();
   });

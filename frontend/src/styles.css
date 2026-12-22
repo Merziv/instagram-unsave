@@ -1247,14 +1247,6 @@ body,
   color: var(--text);
 }
 
-.top-authors-live {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
 .top-authors-complete {
   padding: 1px 7px;
   border-radius: 999px;
@@ -1282,7 +1274,7 @@ body,
   font-size: 12px;
 }
 
-.top-authors-note {
+.pause-note {
   margin: 0;
   font-size: 12px;
   color: var(--amber);
@@ -1362,6 +1354,43 @@ body,
   flex-direction: column;
   gap: 10px;
   border-bottom: 1px solid var(--border);
+}
+
+.picker .progress-card {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 8px 12px;
+}
+
+.picker .progress-header {
+  display: contents;
+}
+
+.picker .progress-card .report-actions {
+  order: 1;
+  margin-left: auto;
+}
+
+.picker .progress-message,
+.picker .cooldown-banner-message {
+  display: none;
+}
+
+.picker .live-counters-grid {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.picker .live-counter {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 10px;
+}
+
+.picker .live-counter-value {
+  font-size: 14px;
 }
 
 .picker-row {
@@ -1696,5 +1725,9 @@ body,
 
   .live-counters-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .picker .live-counters-grid {
+    display: none;
   }
 }

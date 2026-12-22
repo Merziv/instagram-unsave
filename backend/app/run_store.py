@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 from pydantic import TypeAdapter
 
@@ -30,7 +31,12 @@ from backend.app.models import (
     parse_utc_iso,
     utc_now_iso,
 )
-from backend.app.rate_limiter import WINDOW_SECONDS
+from backend.app.rate_limiter import (
+    BLOCK_CODES,
+    RATE_LIMIT_MEMORY,
+    RATE_LIMIT_PAUSES,
+    WINDOW_SECONDS,
+)
 
 _UNSET = object()
 _MEDIA_FILES = TypeAdapter(list[MediaFile])
@@ -95,6 +101,11 @@ class SavedIndexStateRow:
     cooldown_until: str | None
     last_error: str | None
     updated_at: str
+
+
+class ScanPause(NamedTuple):
+    end: datetime
+    blocked: bool
 
 
 def _resolve_utc_now(ts: str | None) -> datetime:
@@ -233,6 +244,10 @@ class RunStore:
             # Columns that databases of older versions do not have yet.
             for table, column, sql_type in (
                 ("saved_index_state", "head_gap_cursor", "TEXT"),
+                ("saved_index_state", "scan_paused_until", "TEXT"),
+                ("saved_index_state", "rate_limits_in_a_row", "INTEGER NOT NULL DEFAULT 0"),
+                ("saved_index_state", "limit_wait_until", "TEXT"),
+                ("saved_index_state", "scan_blocked", "INTEGER NOT NULL DEFAULT 0"),
                 ("runs", "viewer_user_id", "TEXT"),
                 ("runs", "review", "INTEGER NOT NULL DEFAULT 0"),
                 ("saved_items", "thumbnail_url", "TEXT"),
@@ -828,6 +843,68 @@ class RunStore:
                 values,
             )
 
+    def pause_account(self, viewer_user_id: str, code: AbortCode, now: datetime) -> None:
+        """Stop scans and unsaving after a rate limit or a block. Other codes change nothing."""
+        blocked = code in BLOCK_CODES
+        if not viewer_user_id or not (blocked or code == AbortCode.RATE_LIMITED):
+            return
+        self.get_or_create_saved_index_state(viewer_user_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT scan_paused_until, rate_limits_in_a_row
+                FROM saved_index_state WHERE viewer_user_id = ?
+                """,
+                (viewer_user_id,),
+            ).fetchone()
+            last_end = parse_utc_iso(row["scan_paused_until"])
+            if last_end is not None and last_end > now and not blocked:
+                return
+            in_a_row = 1
+            if last_end is not None and now - last_end < RATE_LIMIT_MEMORY:
+                in_a_row += row["rate_limits_in_a_row"]
+            if blocked:
+                # The longest pause, also for a rate limit that follows the block.
+                in_a_row = len(RATE_LIMIT_PAUSES)
+            pause = RATE_LIMIT_PAUSES[min(in_a_row, len(RATE_LIMIT_PAUSES)) - 1]
+            conn.execute(
+                """
+                UPDATE saved_index_state
+                SET scan_paused_until = ?, rate_limits_in_a_row = ?, scan_blocked = ?
+                WHERE viewer_user_id = ?
+                """,
+                ((now + pause).isoformat(), in_a_row, int(blocked), viewer_user_id),
+            )
+
+    def record_limit_wait(self, viewer_user_id: str, until: datetime) -> None:
+        self.get_or_create_saved_index_state(viewer_user_id)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE saved_index_state SET limit_wait_until = ? WHERE viewer_user_id = ?",
+                (until.isoformat(), viewer_user_id),
+            )
+
+    def get_scan_pause(self, viewer_user_id: str, now: datetime) -> ScanPause | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT scan_paused_until, limit_wait_until, scan_blocked
+                FROM saved_index_state WHERE viewer_user_id = ?
+                """,
+                (viewer_user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        paused_until = parse_utc_iso(row["scan_paused_until"])
+        ends = [
+            end
+            for end in (paused_until, parse_utc_iso(row["limit_wait_until"]))
+            if end is not None and end > now
+        ]
+        if not ends:
+            return None
+        return ScanPause(max(ends), bool(row["scan_blocked"]) and paused_until in ends)
+
     def get_saved_index_known_pks(
         self,
         viewer_user_id: str,
@@ -853,11 +930,11 @@ class RunStore:
             ).fetchall()
         return {str(row["media_pk"]) for row in rows}
 
-    def has_items_from_saved_list(self, viewer_user_id: str) -> bool:
+    def is_in_saved_index(self, viewer_user_id: str, media_pk: str) -> bool:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM saved_index_items WHERE viewer_user_id = ? AND from_scan = 0 LIMIT 1",
-                (viewer_user_id,),
+                "SELECT 1 FROM saved_index_items WHERE viewer_user_id = ? AND media_pk = ?",
+                (viewer_user_id, media_pk),
             ).fetchone()
         return row is not None
 
@@ -992,24 +1069,17 @@ class RunStore:
                 (cutoff_48h,),
             )
 
-    def count_saved_index_requests_24h(
-        self,
-        viewer_user_id: str,
-        *,
-        now_iso: str | None = None,
-    ) -> int:
-        now_dt = _resolve_utc_now(now_iso)
-        cutoff_24h = (now_dt - timedelta(hours=24)).isoformat()
+    def get_last_saved_index_request_at(self, viewer_user_id: str, endpoint: str) -> str | None:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT COUNT(*) AS cnt
+                SELECT MAX(requested_at) AS last_at
                 FROM saved_index_requests
-                WHERE viewer_user_id = ? AND requested_at >= ?
+                WHERE viewer_user_id = ? AND endpoint = ?
                 """,
-                (viewer_user_id, cutoff_24h),
+                (viewer_user_id, endpoint),
             ).fetchone()
-        return int(row["cnt"]) if row is not None else 0
+        return row["last_at"]
 
     def get_latest_saved_index_viewer_id(self) -> str | None:
         with self._connect() as conn:
@@ -1028,7 +1098,6 @@ class RunStore:
         viewer_user_id: str,
         *,
         running: bool = False,
-        daily_limit: int = 30,
         top_limit: int = 15,
         now_iso: str | None = None,
     ) -> SavedIndexSummary:
@@ -1109,7 +1178,6 @@ class RunStore:
             running=running,
             tail_complete=state.tail_complete if state is not None else False,
             requests_last_24h=requests_24h,
-            daily_limit=daily_limit,
             last_batch_at=state.last_batch_at if state is not None else None,
             cooldown_until=state.cooldown_until if state is not None else None,
             last_error=state.last_error if state is not None else None,

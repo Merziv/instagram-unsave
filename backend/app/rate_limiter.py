@@ -6,6 +6,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
@@ -13,6 +14,18 @@ from backend.app.models import AbortCode, SafetyPresetName
 
 T = TypeVar("T")
 WINDOW_SECONDS = 3600.0
+# Scans and unsaving of an account stop for this long after its 1st, 2nd, ... limit in a row.
+RATE_LIMIT_PAUSES = tuple(timedelta(hours=hours) for hours in (1, 3, 12, 24))
+# After this long without a limit the pauses start from the shortest again.
+RATE_LIMIT_MEMORY = timedelta(days=7)
+BLOCK_CODES = frozenset(
+    {
+        AbortCode.CHECKPOINT_REQUIRED,
+        AbortCode.CHALLENGE_REQUIRED,
+        AbortCode.SENTRY_BLOCK,
+        AbortCode.FEEDBACK_REQUIRED,
+    }
+)
 CooldownCallback = Callable[[float, str], Awaitable[None]]
 
 
@@ -64,13 +77,13 @@ class SafetyConfig:
 
 SAFETY_PRESETS: dict[SafetyPresetName, SafetyConfig] = {
     SafetyPresetName.CONSERVATIVE: SafetyConfig(
-        read_delay_range=(2.5, 5.5),
+        read_delay_range=(2.0, 4.0),
         write_delay_range=(3.5, 7.0),
-        pages_per_cooldown=15,
-        page_cooldown_range=(25.0, 45.0),
+        pages_per_cooldown=20,
+        page_cooldown_range=(20.0, 35.0),
         writes_per_cooldown=10,
         write_cooldown_range=(15.0, 30.0),
-        max_requests_per_hour=120,
+        max_requests_per_hour=500,
         max_writes_per_hour=40,
         max_429_read_retries=2,
         backoff_base_seconds=60.0,
@@ -82,7 +95,7 @@ SAFETY_PRESETS: dict[SafetyPresetName, SafetyConfig] = {
         page_cooldown_range=(15.0, 25.0),
         writes_per_cooldown=15,
         write_cooldown_range=(10.0, 20.0),
-        max_requests_per_hour=180,
+        max_requests_per_hour=800,
         max_writes_per_hour=60,
         max_429_read_retries=2,
         backoff_base_seconds=45.0,
@@ -213,19 +226,7 @@ def classify_response_error(
             retryable_read=False,
         )
 
-    if (
-        bool(body.get("require_login"))
-        or gql_requires_reauth
-        or "login_required" in combined
-        or "not_logged_in" in combined
-        or status_code == 401
-    ):
-        return InstagramSafetyAbort(
-            AbortCode.SESSION_EXPIRED,
-            "Sesja Instagrama wygasła lub wymaga ponownego zalogowania w Firefoxie (login_required).",
-            retryable_read=False,
-        )
-
+    # Before the sign-in check: Instagram also sends its rate limit as HTTP 401 with require_login.
     if (
         status_code == 429
         or gql_rate_limited
@@ -237,6 +238,19 @@ def classify_response_error(
             AbortCode.RATE_LIMITED,
             "Instagram ograniczył tempo zapytań (HTTP 429 / rate limit).",
             retryable_read=True,
+        )
+
+    if (
+        bool(body.get("require_login"))
+        or gql_requires_reauth
+        or "login_required" in combined
+        or "not_logged_in" in combined
+        or status_code == 401
+    ):
+        return InstagramSafetyAbort(
+            AbortCode.SESSION_EXPIRED,
+            "Sesja Instagrama wygasła lub wymaga ponownego zalogowania w Firefoxie (login_required).",
+            retryable_read=False,
         )
 
     if status_code == 403:

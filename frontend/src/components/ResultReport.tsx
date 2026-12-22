@@ -12,8 +12,8 @@ export interface ResultReportProps {
   onVerify?: () => void;
   onSelect?: () => void;
   busy?: boolean;
-  /** Set when the scan belongs to another account, so only that account may change it. */
-  accountNote?: string | null;
+  /** Why resuming and verifying is not possible now. */
+  lockNote?: string | null;
 }
 
 function formatPolishCount(
@@ -123,7 +123,7 @@ export function ResultReport({
   onVerify,
   onSelect,
   busy = false,
-  accountNote = null,
+  lockNote = null,
 }: ResultReportProps): JSX.Element {
   const isWaitingForChoice = report.phase === "review";
   const statusInfo = isWaitingForChoice
@@ -142,10 +142,11 @@ export function ResultReport({
       ? `Wykryte do momentu przerwania (${report.remaining_items.length})`
       : `Nadal zapisane / Nieusunięte (${report.remaining_items.length})`;
 
+  const canBeVerified = !report.review || hasUnsaved;
   const showVerifyButton =
     report.verification.status !== "completed" &&
     report.status !== "running" &&
-    (!report.review || hasUnsaved) &&
+    canBeVerified &&
     Boolean(onVerify);
 
   const showResumeButton = report.resumable;
@@ -155,10 +156,13 @@ export function ResultReport({
       <header className="report-header">
         <div className="report-title-block">
           <h2 className="report-title">Raport: @{report.target_username}</h2>
-          <p className="report-scanned">
-            Przeskanowano: {formatBreakdown(report.scanned_posts, report.scanned_reels)}
-          </p>
-          {accountNote && <p className="report-scanned">{accountNote}</p>}
+          {/* Saved once a page, so during a scan it is behind the live counters. */}
+          {report.status !== "running" && (
+            <p className="report-scanned">
+              Przeskanowano: {formatBreakdown(report.scanned_posts, report.scanned_reels)}
+            </p>
+          )}
+          {lockNote && <p className="report-scanned">{lockNote}</p>}
         </div>
         <div className="report-actions">
           <span className={statusInfo.className}>{statusInfo.label}</span>
@@ -166,7 +170,7 @@ export function ResultReport({
             <button
               type="button"
               className="btn"
-              disabled={busy || Boolean(accountNote)}
+              disabled={busy || Boolean(lockNote)}
               onClick={() => onVerify?.()}
             >
               Zweryfikuj ponownie (read-only)
@@ -176,18 +180,17 @@ export function ResultReport({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || Boolean(accountNote)}
+              disabled={busy || Boolean(lockNote)}
               onClick={() => onResume?.()}
             >
               Wznów od punktu zatrzymania
             </button>
           )}
-          {report.can_select && (
+          {onSelect && (
             <button
               type="button"
               className={`btn${isWaitingForChoice ? " btn-primary" : ""}`}
-              disabled={busy}
-              onClick={() => onSelect?.()}
+              onClick={onSelect}
             >
               Otwórz galerię ({report.remaining_items.length + report.kept_items.length})
             </button>
@@ -217,7 +220,7 @@ export function ResultReport({
         </div>
       </div>
 
-      {!isWaitingForChoice && (
+      {canBeVerified && (
         <div className="verification-row">
           <span className={verificationInfo.className} title={verificationInfo.title}>
             {verificationInfo.label}
@@ -296,7 +299,7 @@ export function ResultReport({
       {hasKept && (
         <details className="link-details" data-testid="kept-group">
           <summary className="link-group-title">
-            {`Linki do ${isWaitingForChoice ? "zapisanych" : "zostawionych w zapisanych"} (${
+            {`Linki do ${hasUnsaved || hasRemaining ? "zostawionych w zapisanych" : "zapisanych"} (${
               report.kept_items.length
             })`}
           </summary>

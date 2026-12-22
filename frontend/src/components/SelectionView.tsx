@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type JSX } from "react";
+import { useEffect, useRef, useState, type JSX, type ReactNode } from "react";
 import {
   chooseDownloadFolder,
   downloadPost,
@@ -9,14 +9,21 @@ import {
 import type { MediaKind, RunReport } from "../types";
 import { Lightbox } from "./Lightbox";
 
+export interface Picks {
+  pks: string[];
+  /** Kinds taken with "Zaznacz wszystkie", with the posts a running scan has yet to find. */
+  kinds: MediaKind[];
+}
+
 export interface SelectionViewProps {
   report: RunReport;
-  selected: string[];
+  picks: Picks;
   busy: boolean;
   error: string | null;
-  /** Set when the scan belongs to another account, so only that account may unsave or refresh links. */
-  accountNote?: string | null;
-  onSelectedChange: (mediaPks: string[]) => void;
+  /** Why unsaving and refreshing links is not possible now. Viewing and downloading still are. */
+  lockNote?: string | null;
+  liveProgress?: ReactNode;
+  onPicksChange: (picks: Picks) => void;
   onBack: () => void;
   onUnsave: (mediaPks: string[]) => void;
   onRefreshLinks: (mediaPk: string) => Promise<void>;
@@ -64,11 +71,12 @@ export function formatDuration(seconds: number): string {
 
 export function SelectionView({
   report,
-  selected,
+  picks,
   busy,
   error,
-  accountNote = null,
-  onSelectedChange,
+  lockNote = null,
+  liveProgress,
+  onPicksChange,
   onBack,
   onUnsave,
   onRefreshLinks,
@@ -90,6 +98,10 @@ export function SelectionView({
 
   const items = [...report.remaining_items, ...report.kept_items];
   const allPks = items.map((item) => item.media_pk);
+  const pickedPks = new Set(picks.pks);
+  const selected = items
+    .filter((item) => pickedPks.has(item.media_pk) || picks.kinds.includes(item.kind))
+    .map((item) => item.media_pk);
   const chosen = new Set(selected);
   const visible = items.filter((item) => kind === null || item.kind === kind);
   const visiblePks = visible.map((item) => item.media_pk);
@@ -202,24 +214,27 @@ export function SelectionView({
     }
   };
 
-  const change = (next: Set<string>) => {
+  const change = (next: Set<string>, kinds: MediaKind[] = []) => {
     setToConfirm(null);
-    onSelectedChange(allPks.filter((pk) => next.has(pk)));
+    onPicksChange({ pks: allPks.filter((pk) => next.has(pk)), kinds });
   };
 
   const handleTileClick = (pk: string, withShift: boolean) => {
     const next = new Set(chosen);
+    let { kinds } = picks;
     const start = rangeStartRef.current ? visiblePks.indexOf(rangeStartRef.current) : -1;
     if (withShift && start >= 0) {
       const end = visiblePks.indexOf(pk);
       visiblePks
         .slice(Math.min(start, end), Math.max(start, end) + 1)
         .forEach((inRange) => next.add(inRange));
-    } else if (!next.delete(pk)) {
+    } else if (next.delete(pk)) {
+      kinds = [];
+    } else {
       next.add(pk);
     }
     rangeStartRef.current = pk;
-    change(next);
+    change(next, kinds);
   };
 
   const invertVisible = () => {
@@ -229,10 +244,10 @@ export function SelectionView({
   };
 
   const downloading = download?.running ?? false;
-  const locked = busy || downloading || refreshingPk !== null || Boolean(accountNote);
-  const refreshDisabled = busy || refreshingPk !== null || Boolean(accountNote);
+  const locked = busy || downloading || refreshingPk !== null || Boolean(lockNote);
+  const refreshDisabled = busy || refreshingPk !== null || Boolean(lockNote);
   const refreshHint =
-    accountNote ??
+    lockNote ??
     "2 zapytania do Instagrama z Twojego konta. Przy wielu postach mniej zużyje nowy skan.";
   const duration = seconds === null ? "" : `ok. ${formatDuration(seconds)}`;
   const tabs: [MediaKind | null, string][] = [
@@ -244,6 +259,7 @@ export function SelectionView({
   return (
     <main className="picker" aria-label="Wybór postów do usunięcia">
       <div className="picker-head">
+        {liveProgress}
         <div className="picker-row picker-row-split">
           <div className="picker-row">
             <button
@@ -295,7 +311,12 @@ export function SelectionView({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => change(new Set([...chosen, ...visiblePks]))}
+              onClick={() =>
+                change(
+                  new Set([...chosen, ...visiblePks]),
+                  kind ? [...picks.kinds, kind] : ["post", "reel"]
+                )
+              }
             >
               Zaznacz wszystkie
             </button>
@@ -416,7 +437,7 @@ export function SelectionView({
                 Zaznaczono {selected.length} z {items.length}
               </strong>
               <p className="picker-note">
-                {accountNote ??
+                {lockNote ??
                   (duration ? `Usuwanie potrwa ${duration}` : "Shift i klik zaznacza zakres")}
               </p>
             </>

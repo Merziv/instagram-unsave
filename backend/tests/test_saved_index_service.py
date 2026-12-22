@@ -13,11 +13,17 @@ from backend.app.models import (
     MediaKind,
     SavedIndexItem,
     SavedIndexPage,
+    SavedIndexTickResponse,
     SessionCookies,
 )
 from backend.app.rate_limiter import InstagramSafetyAbort
 from backend.app.run_store import RunStore
-from backend.app.saved_index_service import SavedIndexConfig, SavedIndexService
+from backend.app.saved_index_service import SavedIndexService
+
+
+EXPIRED_CURSOR = InstagramSafetyAbort(
+    AbortCode.NETWORK_ERROR, "Instagram zwrócił nieoczekiwany błąd (HTTP 400: fail)."
+)
 
 
 def _session(user_id: str = "99") -> SessionCookies:
@@ -78,646 +84,366 @@ class FakeSavedClient:
         self.closed = True
 
 
-async def _no_sleep(_seconds: float) -> None:
-    await asyncio.sleep(0)
+def _page(*items: SavedIndexItem, next_max_id: str | None = None) -> SavedIndexPage:
+    return SavedIndexPage(
+        items=list(items), next_max_id=next_max_id, more_available=next_max_id is not None
+    )
 
 
-async def test_first_batch_populates_up_to_six_pages_and_respects_25_min_gap_on_restart(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    clock = FakeClock()
-    pages: dict[str | None, SavedIndexPage | Exception] = {}
-    for i in range(8):
-        cur = None if i == 0 else f"CUR_{i}"
-        nxt = f"CUR_{i + 1}"
-        pages[cur] = SavedIndexPage(
-            items=[_item(f"p{i}_1", "alice"), _item(f"p{i}_2", "bob", MediaKind.REEL)],
-            next_max_id=nxt,
-            more_available=True,
-        )
-
-    clients: list[FakeSavedClient] = []
-
-    def _factory(_sess: SessionCookies) -> FakeSavedClient:
-        c = FakeSavedClient(pages)
-        clients.append(c)
-        return c
-
-    svc = SavedIndexService(
+def _service(store: RunStore, client: Any, clock: FakeClock, **options: Any) -> SavedIndexService:
+    return SavedIndexService(
         store=store,
-        client_factory=_factory,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
+        client_factory=client if callable(client) else lambda _s: client,
+        has_active_scan=options.pop("has_active_scan", lambda: False),
         now_fn=clock,
+        **options,
     )
 
-    resp1 = await svc.trigger_tick(_session("99"))
-    assert resp1.started is True
-    await svc.wait_for_batch()
 
-    assert len(clients) == 1
-    assert len(clients[0].calls) == 6
-    assert all(cnt == 50 for _, cnt in clients[0].calls)
-    assert clients[0].closed is True
-
-    summary = svc.get_summary("99")
-    assert summary.indexed_count == 12
-    assert summary.requests_last_24h == 6
-    assert summary.running is False
-    assert store.get_or_create_saved_index_state("99").tail_cursor == "CUR_6"
-
-    # Rapid restart 5 minutes later must be blocked by 25-minute minimum gap.
-    clock.advance(minutes=5)
-    resp2 = await svc.trigger_tick(_session("99"))
-    assert resp2.started is False
-    assert resp2.reason == "min_batch_gap"
-    assert len(clients) == 1
+async def _tick(svc: SavedIndexService, user_id: str = "99") -> SavedIndexTickResponse:
+    response = await svc.trigger_tick(_session(user_id))
+    await svc.wait_until_idle()
+    return response
 
 
-async def test_subsequent_batch_runs_head_sync_stopping_at_known_pk_then_tail_backfill(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    clock = FakeClock()
-    store.get_or_create_saved_index_state("99", "me")
-    store.upsert_saved_index_items(
-        "99",
-        [_item("old_1", "alice"), _item("old_2", "alice")],
-    )
-    store.update_saved_index_state(
-        "99",
-        tail_cursor="TAIL_1",
-        last_batch_at=(clock() - timedelta(minutes=30)).isoformat(),
-    )
-
-    pages: dict[str | None, SavedIndexPage | Exception] = {
-        None: SavedIndexPage(
-            items=[_item("new_1", "charlie"), _item("old_1", "alice")],
-            next_max_id="HEAD_2",
-            more_available=True,
-        ),
-        "TAIL_1": SavedIndexPage(
-            items=[_item("deep_1", "bob")],
-            next_max_id="TAIL_2",
-            more_available=True,
-        ),
-        "TAIL_2": SavedIndexPage(
-            items=[_item("deep_2", "bob")],
-            next_max_id=None,
-            more_available=False,
-        ),
-    }
-    client = FakeSavedClient(pages)
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    resp = await svc.trigger_tick(_session("99"))
-    assert resp.started is True
-    await svc.wait_for_batch()
-
-    # 1 head call (stopped on known old_1) + 2 tail calls until more_available=False
-    assert [cur for cur, _ in client.calls] == [None, "TAIL_1", "TAIL_2"]
-    summary = svc.get_summary("99")
-    assert summary.indexed_count == 5
-    assert summary.tail_complete is True
-    assert summary.requests_last_24h == 3
+async def _ticks(svc: SavedIndexService, clock: FakeClock, count: int, **gap: Any) -> None:
+    for _ in range(count):
+        clock.advance(**(gap or {"minutes": 5}))
+        await _tick(svc)
 
 
-async def test_daily_budget_30_blocks_further_batches_until_window_expires(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    clock = FakeClock()
-    store.get_or_create_saved_index_state("99", "me")
-    for i in range(30):
-        store.record_saved_index_request(
-            "99", "tail", now_iso=(clock() - timedelta(hours=1, seconds=i)).isoformat()
-        )
-
-    called = False
-
-    def _factory(_s: SessionCookies) -> FakeSavedClient:
-        nonlocal called
-        called = True
-        return FakeSavedClient({})
-
-    svc = SavedIndexService(
-        store=store,
-        client_factory=_factory,
-        has_active_scan=lambda: False,
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    resp = await svc.trigger_tick(_session("99"))
-    assert resp.started is False
-    assert resp.reason == "daily_budget_reached"
-    assert called is False
+def _cursors(client: FakeSavedClient) -> list[str | None]:
+    return [cursor for cursor, _count in client.calls]
 
 
-async def test_security_or_429_abort_sets_24h_cooldown_with_zero_retries_and_closes_client(
-    tmp_path: Path,
-) -> None:
+async def test_a_tick_reads_one_page_and_the_next_one_waits_half_a_minute(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "runs.db")
     clock = FakeClock()
     client = FakeSavedClient(
         {
-            None: InstagramSafetyAbort(
-                AbortCode.RATE_LIMITED,
-                "HTTP 429 rate limit",
-                retryable_read=True,
-            )
+            None: _page(_item("p1", "alice"), _item("p2", "bob", MediaKind.REEL), next_max_id="C1"),
+            "C1": _page(_item("p3", "alice"), next_max_id="C2"),
         }
     )
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
+    svc = _service(store, client, clock)
 
-    resp = await svc.trigger_tick(_session("99"))
-    assert resp.started is True
-    await svc.wait_for_batch()
-
-    assert len(client.calls) == 1  # zero retries
+    assert (await _tick(svc)).started is True
+    assert client.calls == [(None, 50)]
     assert client.closed is True
     summary = svc.get_summary("99")
-    assert summary.cooldown_until is not None
-    assert summary.last_error is not None
+    assert (summary.indexed_count, summary.requests_last_24h, summary.running) == (2, 1, False)
 
-    clock.advance(hours=2)
-    blocked = await svc.trigger_tick(_session("99"))
-    assert blocked.started is False
-    assert blocked.reason == "cooldown_active"
+    # Also after a restart of the app.
+    svc = _service(store, client, clock)
+    clock.advance(seconds=29)
+    refused = await _tick(svc)
+    assert (refused.started, refused.reason) == (False, "too_soon")
+    clock.advance(seconds=1)
+    assert (await _tick(svc)).started is True
+    assert _cursors(client) == [None, "C1"]
+
+
+async def test_the_history_goes_on_between_checks_for_new_posts(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    pages = {f"C{i}": _page(_item(f"p{i}", "alice"), next_max_id=f"C{i + 1}") for i in range(1, 60)}
+    client = FakeSavedClient({None: _page(_item("p0", "alice"), next_max_id="C1"), **pages})
+    svc = _service(store, client, clock)
+
+    await _ticks(svc, clock, 38)
+
+    # The first page of the history is also the first check. The next one comes 3 h later.
+    assert _cursors(client) == [None, *(f"C{i}" for i in range(1, 36)), None, "C36"]
+
+
+async def test_requests_of_the_last_day_do_not_stop_the_next_one(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    store.update_saved_index_state("99", tail_cursor="DEEP")
+    for minutes in range(5, 505, 5):
+        store.record_saved_index_request(
+            "99", "head", now_iso=(clock() - timedelta(minutes=minutes)).isoformat()
+        )
+    client = FakeSavedClient({"DEEP": _page(_item("p1", "alice"))})
+    svc = _service(store, client, clock)
+
+    assert (await _tick(svc)).started is True
+    assert svc.get_summary("99").requests_last_24h == 101
+
+
+async def test_a_complete_index_asks_only_for_new_posts_every_three_hours(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    # An account with nothing saved, where the first post comes later.
+    client = FakeSavedClient({None: _page()})
+    svc = _service(store, client, clock)
+    await _tick(svc)
+    assert svc.get_summary("99").tail_complete is True
+
+    client.pages[None] = _page(_item("first", "alice"))
+    await _ticks(svc, clock, 35)
+    assert _cursors(client) == [None]
+    refused = await _tick(svc)
+    assert (refused.started, refused.reason) == (False, "up_to_date")
+
+    await _ticks(svc, clock, 1)
+    assert _cursors(client) == [None, None]
+    assert svc.get_summary("99").indexed_count == 1
+
+
+async def test_rate_limit_stops_all_requests_for_24_hours(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    client = FakeSavedClient(
+        {None: InstagramSafetyAbort(AbortCode.RATE_LIMITED, "HTTP 429 rate limit", retryable_read=True)}
+    )
+    svc = _service(store, client, clock)
+
+    await _tick(svc)
+    assert client.closed is True
+    summary = svc.get_summary("99")
+    assert summary.last_error == "HTTP 429 rate limit"
+    assert summary.scan_paused_until == (clock.now + timedelta(hours=1)).isoformat()
+
+    await _ticks(svc, clock, 287)
+    assert svc.get_summary("99").scan_paused_until is None
+    assert len(client.calls) == 1
+    assert (await _tick(svc)).reason == "cooldown_active"
+
+    await _ticks(svc, clock, 1)
+    assert len(client.calls) == 2
+
+
+async def test_index_waits_as_long_as_a_scan_that_hit_the_limit(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    client = FakeSavedClient({None: _page(_item("p1", "alice"))})
+    svc = _service(store, client, clock)
+    store.record_limit_wait("99", clock.now + timedelta(seconds=60))
+
+    assert (await _tick(svc)).reason == "cooldown_active"
+    clock.advance(seconds=60)
+    assert (await _tick(svc)).started is True
+
+
+async def test_other_errors_pause_for_an_hour_and_keep_the_place(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    client = FakeSavedClient(
+        {
+            None: _page(_item("p1", "alice"), next_max_id="C1"),
+            "C1": InstagramSafetyAbort(AbortCode.NETWORK_ERROR, "Instagram zwrócił nieoczekiwany błąd (HTTP 503)."),
+        }
+    )
+    svc = _service(store, client, clock)
+
+    await _ticks(svc, clock, 2)
+    assert "HTTP 503" in (svc.get_summary("99").last_error or "")
+    assert svc.get_summary("99").scan_paused_until is None
+    client.pages["C1"] = _page(_item("p2", "bob"))
+    await _ticks(svc, clock, 11)
+    assert _cursors(client) == [None, "C1"]
+
+    await _ticks(svc, clock, 1)
+    assert _cursors(client) == [None, "C1", "C1"]
+    summary = svc.get_summary("99")
+    assert (summary.tail_complete, summary.indexed_count, summary.last_error) == (True, 2, None)
 
 
 @pytest.mark.parametrize(
     "dead_page",
     [
-        InstagramSafetyAbort(
-            AbortCode.NETWORK_ERROR, "Instagram zwrócił nieoczekiwany błąd (HTTP 400: fail)."
-        ),
-        SavedIndexPage(items=[], next_max_id="DEAD", more_available=True),
+        EXPIRED_CURSOR,
+        _page(next_max_id="C2"),
+        _page(next_max_id="C1"),
     ],
-    ids=["expired", "repeated"],
+    ids=["expired", "repeats itself", "goes back"],
 )
-async def test_dead_tail_cursor_restarts_the_history_from_the_top_in_the_next_batch(
+async def test_dead_tail_cursor_restarts_the_history_from_the_top_after_an_hour(
     tmp_path: Path, dead_page: SavedIndexPage | Exception
 ) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    client = FakeSavedClient(
+        {
+            None: _page(_item("k1", "alice"), next_max_id="C1"),
+            "C1": _page(_item("k2", "alice"), next_max_id="C2"),
+            "C2": dead_page,
+        }
+    )
+    svc = _service(store, client, clock)
+
+    await _ticks(svc, clock, 3)
+    assert _cursors(client) == [None, "C1", "C2"]
+    assert "od początku" in (svc.get_summary("99").last_error or "")
+
+    client.pages["C2"] = _page(_item("deep", "bob"))
+    await _ticks(svc, clock, 11)
+    assert len(client.calls) == 3
+    await _ticks(svc, clock, 3)
+    assert _cursors(client)[3:] == [None, "C1", "C2"]
+    summary = svc.get_summary("99")
+    assert (summary.tail_complete, summary.indexed_count, summary.last_error) == (True, 3, None)
+
+
+async def test_opens_a_database_where_an_older_version_gave_up_on_the_cursor(tmp_path: Path) -> None:
     db = tmp_path / "runs.db"
     RunStore(db)
-    with sqlite3.connect(db) as conn:  # a database where an older version gave up for good
+    with sqlite3.connect(db) as conn:
         conn.execute(
             "ALTER TABLE saved_index_state ADD COLUMN cursor_expired INTEGER NOT NULL DEFAULT 1"
         )
-    store = RunStore(db)
-    clock = FakeClock()
-    store.upsert_saved_index_items("99", [_item(pk, "alice") for pk in ("k1", "k2", "k3")])
-    store.update_saved_index_state(
-        "99",
-        tail_cursor="DEAD",
-        last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
-    )
-    client = FakeSavedClient(
-        {
-            "DEAD": dead_page,
-            None: SavedIndexPage(items=[_item("k1", "alice")], next_max_id="P2", more_available=True),
-            "P2": SavedIndexPage(items=[_item("k2", "alice")], next_max_id="P3", more_available=True),
-            "P3": SavedIndexPage(items=[_item("k3", "alice")], next_max_id="P4", more_available=True),
-            "P4": SavedIndexPage(items=[_item("deep", "bob")], next_max_id=None, more_available=False),
-        }
-    )
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    await svc.trigger_tick(_session("99"))
-    await svc.wait_for_batch()
-    assert [cur for cur, _ in client.calls] == [None, "DEAD"]
-    assert "od początku" in (svc.get_summary("99").last_error or "")
-
-    clock.advance(minutes=35)
-    await svc.trigger_tick(_session("99"))
-    await svc.wait_for_batch()
-    summary = svc.get_summary("99")
-    assert [cur for cur, _ in client.calls][2:] == [None, None, "P2", "P3", "P4"]
-    assert summary.tail_complete is True
-    assert summary.indexed_count == 4
-    assert summary.last_error is None
+    client = FakeSavedClient({None: _page(_item("p1", "alice"))})
+    svc = _service(RunStore(db), client, FakeClock())
+    await _tick(svc)
+    assert svc.get_summary("99").tail_complete is True
 
 
-async def test_pause_for_scan_cancels_in_flight_batch_and_blocks_during_active_scan(
-    tmp_path: Path,
-) -> None:
+async def test_a_scan_cancels_the_request_and_blocks_the_next_ones(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "runs.db")
     clock = FakeClock()
     scan_active = False
-    entered_sleep = asyncio.Event()
+    fetch_started = asyncio.Event()
 
-    pages: dict[str | None, SavedIndexPage | Exception] = {
-        None: SavedIndexPage(items=[_item("p1", "alice")], next_max_id="CUR_1", more_available=True),
-        "CUR_1": SavedIndexPage(items=[_item("p2", "bob")], next_max_id="CUR_2", more_available=True),
-    }
-    client = FakeSavedClient(pages)
+    async def _blocking_fetch(_cursor: str | None, _count: int) -> None:
+        fetch_started.set()
+        await asyncio.sleep(10.0)
 
-    async def _slow_sleep(_seconds: float) -> None:
-        entered_sleep.set()
-        await asyncio.sleep(30.0)
+    store.update_saved_index_state("99", tail_cursor="C1")
+    store.record_saved_index_request("99", "head", now_iso=clock().isoformat())
+    client = FakeSavedClient({"C1": _page(_item("p1", "alice"))}, on_fetch=_blocking_fetch)
+    svc = _service(store, client, clock, has_active_scan=lambda: scan_active)
 
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: scan_active,
-        config=SavedIndexConfig(inter_page_delay_range=(5.0, 5.0)),
-        sleep_fn=_slow_sleep,
-        now_fn=clock,
-    )
-
-    resp = await svc.trigger_tick(_session("99"))
-    assert resp.started is True
-    await asyncio.wait_for(entered_sleep.wait(), timeout=2.0)
-
+    assert (await svc.trigger_tick(_session("99"))).started is True
+    await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
     scan_active = True
     await svc.pause_and_wait(timeout=2.0)
 
-    # Page 1 persisted and cursor kept; page 2 never fetched.
-    assert [cur for cur, _ in client.calls] == [None]
     assert client.closed is True
-    assert svc.get_summary("99").indexed_count == 1
-    assert store.get_or_create_saved_index_state("99").tail_cursor == "CUR_1"
+    assert svc.is_running() is False
+    assert svc.get_summary("99").indexed_count == 0
+    assert svc.get_summary("99").cooldown_until is None
+    assert store.get_or_create_saved_index_state("99").tail_cursor == "C1"
 
-    blocked = await svc.trigger_tick(_session("99"))
-    assert blocked.started is False
-    assert blocked.reason == "scan_active"
+    clock.advance(minutes=5)
+    assert (await _tick(svc)).reason == "scan_active"
+    assert len(client.calls) == 1
 
 
-async def test_account_switch_and_auto_disabled_cancel_and_isolate(
-    tmp_path: Path,
-) -> None:
+async def test_turning_the_index_off_cancels_the_request(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "runs.db")
     clock = FakeClock()
-    entered_sleep = asyncio.Event()
+    fetch_started = asyncio.Event()
 
-    async def _slow_sleep(_seconds: float) -> None:
-        entered_sleep.set()
-        await asyncio.sleep(30.0)
+    async def _blocking_fetch(_cursor: str | None, _count: int) -> None:
+        fetch_started.set()
+        await asyncio.sleep(10.0)
 
-    client_a = FakeSavedClient(
-        {
-            None: SavedIndexPage(items=[_item("a1", "author_a")], next_max_id="A1", more_available=True),
-            "A1": SavedIndexPage(items=[_item("a2", "author_a")], next_max_id=None, more_available=False),
-        }
-    )
-    client_b = FakeSavedClient(
-        {
-            None: SavedIndexPage(items=[_item("b1", "author_b")], next_max_id=None, more_available=False),
-        }
-    )
+    client = FakeSavedClient({None: _page(_item("a1", "author_a"))}, on_fetch=_blocking_fetch)
+    svc = _service(store, client, clock)
+    await svc.trigger_tick(_session("99"))
+    await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
 
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda s: client_a if s.cookies.get("ds_user_id") == "11" else client_b,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(5.0, 5.0)),
-        sleep_fn=_slow_sleep,
-        now_fn=clock,
-    )
-
-    resp_a = await svc.trigger_tick(_session("11"))
-    assert resp_a.started is True
-    await asyncio.wait_for(entered_sleep.wait(), timeout=2.0)
-
-    updated = await svc.set_auto_enabled("11", False)
-    assert updated.auto_enabled is False
-    assert updated.running is False
-    assert client_a.closed is True
-    assert (await svc.trigger_tick(_session("11"))).reason == "auto_disabled"
-
-    svc_fast = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client_b,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-    resp_b = await svc_fast.trigger_tick(_session("22"))
-    assert resp_b.started is True
-    await svc_fast.wait_for_batch()
-
-    assert [a.username for a in svc_fast.get_summary("11").top_authors] == ["author_a"]
-    assert [a.username for a in svc_fast.get_summary("22").top_authors] == ["author_b"]
+    updated = await svc.set_auto_enabled("99", False)
+    assert (updated.auto_enabled, updated.running) == (False, False)
+    assert client.closed is True
+    clock.advance(minutes=5)
+    assert (await _tick(svc)).reason == "auto_disabled"
 
 
-async def test_account_switch_waits_for_previous_batch_before_starting_new_one(
-    tmp_path: Path,
-) -> None:
+async def test_accounts_have_separate_indexes_and_never_send_at_the_same_time(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "runs.db")
     clock = FakeClock()
     in_flight: set[str] = set()
     overlap_detected = False
     a_entered = asyncio.Event()
 
-    async def _on_fetch_a(_cur: str | None, _cnt: int) -> None:
-        nonlocal overlap_detected
-        if in_flight:
-            overlap_detected = True
-        in_flight.add("11")
-        a_entered.set()
-        try:
-            await asyncio.sleep(10.0)
-        finally:
-            in_flight.discard("11")
+    def _slow_fetch(user_id: str, seconds: float) -> Any:
+        async def _fetch(_cursor: str | None, _count: int) -> None:
+            nonlocal overlap_detected
+            overlap_detected = overlap_detected or bool(in_flight)
+            in_flight.add(user_id)
+            if user_id == "11":
+                a_entered.set()
+            try:
+                await asyncio.sleep(seconds)
+            finally:
+                in_flight.discard(user_id)
 
-    async def _on_fetch_b(_cur: str | None, _cnt: int) -> None:
-        nonlocal overlap_detected
-        if in_flight:
-            overlap_detected = True
-        in_flight.add("22")
-        try:
-            await asyncio.sleep(0)
-        finally:
-            in_flight.discard("22")
+        return _fetch
 
-    client_a = FakeSavedClient(
-        {None: SavedIndexPage(items=[_item("a1", "auth_a")], next_max_id=None, more_available=False)},
-        on_fetch=_on_fetch_a,
-    )
-    client_b = FakeSavedClient(
-        {None: SavedIndexPage(items=[_item("b1", "auth_b")], next_max_id=None, more_available=False)},
-        on_fetch=_on_fetch_b,
+    client_a = FakeSavedClient({None: _page(_item("a1", "auth_a"))}, on_fetch=_slow_fetch("11", 10.0))
+    client_b = FakeSavedClient({None: _page(_item("b1", "auth_b"))}, on_fetch=_slow_fetch("22", 0.05))
+    svc = _service(
+        store, lambda s: client_a if s.cookies["ds_user_id"] == "11" else client_b, clock
     )
 
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda s: client_a if s.cookies.get("ds_user_id") == "11" else client_b,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    r_a = await svc.trigger_tick(_session("11"))
-    assert r_a.started is True
+    assert (await svc.trigger_tick(_session("11"))).started is True
     await asyncio.wait_for(a_entered.wait(), timeout=2.0)
+    first, second = await asyncio.gather(
+        svc.trigger_tick(_session("22")), svc.trigger_tick(_session("22"))
+    )
+    await svc.wait_until_idle()
 
-    r_b = await svc.trigger_tick(_session("22"))
-    assert r_b.started is True
+    assert sorted([first.started, second.started]) == [False, True]
     assert client_a.closed is True
-    await svc.wait_for_batch()
     assert client_b.closed is True
+    assert len(client_b.calls) == 1
     assert overlap_detected is False
+    assert svc.get_summary("11").top_authors == []
     assert [a.username for a in svc.get_summary("22").top_authors] == ["auth_b"]
 
 
-async def test_pause_and_wait_drains_in_flight_fetch_before_returning(
+async def test_new_posts_are_read_down_to_the_first_known_one_before_the_history(
     tmp_path: Path,
 ) -> None:
     store = RunStore(tmp_path / "runs.db")
     clock = FakeClock()
-    fetch_started = asyncio.Event()
-
-    async def _blocking_fetch(_cur: str | None, _cnt: int) -> None:
-        fetch_started.set()
-        await asyncio.sleep(10.0)
-
+    store.upsert_saved_index_items("99", [_item("old", "alice"), _item("burst1_top", "bob")])
+    store.update_saved_index_state("99", head_gap_cursor="GAP_OF_BURST_1", tail_cursor="DEEP")
     client = FakeSavedClient(
-        {None: SavedIndexPage(items=[_item("p1", "alice")], next_max_id=None, more_available=False)},
-        on_fetch=_blocking_fetch,
-    )
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    r = await svc.trigger_tick(_session("99"))
-    assert r.started is True
-    await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
-
-    await svc.pause_and_wait(timeout=2.0)
-    assert client.closed is True
-    assert svc.is_running() is False
-
-
-async def test_transient_network_error_and_single_zero_insert_tail_page_do_not_brick_backfill(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    clock = FakeClock()
-    store.get_or_create_saved_index_state("99", "me")
-    store.upsert_saved_index_items("99", [_item("k1", "alice"), _item("k2", "alice")])
-    store.update_saved_index_state(
-        "99",
-        tail_cursor="TAIL_A",
-        last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
-    )
-
-    # Batch 1: transient NETWORK_ERROR on tail must keep the cursor.
-    client1 = FakeSavedClient(
         {
-            None: SavedIndexPage(items=[_item("k1", "alice")], next_max_id="H2", more_available=True),
-            "TAIL_A": InstagramSafetyAbort(
-                AbortCode.NETWORK_ERROR, "Błąd połączenia sieciowego: timeout", retryable_read=False
-            ),
+            None: _page(_item("n1", "bob"), next_max_id="N2"),
+            "N2": _page(_item("n2", "bob"), next_max_id="N3"),
+            "N3": _page(_item("n3", "bob"), _item("burst1_top", "bob"), next_max_id="X"),
+            "GAP_OF_BURST_1": _page(_item("burst1_rest", "bob"), _item("old", "alice"), next_max_id="Y"),
+            "DEEP": _page(_item("deep", "eve")),
         }
     )
-    svc1 = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client1,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-    await svc1.trigger_tick(_session("99"))
-    await svc1.wait_for_batch()
-    assert store.get_or_create_saved_index_state("99").tail_cursor == "TAIL_A"
+    svc = _service(store, client, clock)
 
-    # Batch 2: a page with nothing new does not stop the batch, the next page has new items.
-    clock.advance(minutes=35)
-    client2 = FakeSavedClient(
-        {
-            None: SavedIndexPage(items=[_item("k1", "alice")], next_max_id="H2", more_available=True),
-            "TAIL_A": SavedIndexPage(items=[_item("k2", "alice")], next_max_id="TAIL_B", more_available=True),
-            "TAIL_B": SavedIndexPage(items=[_item("k3", "bob")], next_max_id=None, more_available=False),
-        }
-    )
-    svc2 = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client2,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-    await svc2.trigger_tick(_session("99"))
-    await svc2.wait_for_batch()
-    s2 = svc2.get_summary("99")
-    assert s2.tail_complete is True
-    assert s2.indexed_count == 3
+    await _ticks(svc, clock, 5)
 
-
-async def test_head_sync_persists_head_gap_cursor_when_over_two_pages_of_new_saves_arrive(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    clock = FakeClock()
-    store.get_or_create_saved_index_state("99", "me")
-    store.upsert_saved_index_items("99", [_item("old_anchor", "alice")])
-    store.update_saved_index_state(
-        "99",
-        tail_cursor=None,
-        tail_complete=True,
-        last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
-    )
-
-    # 3 pages of brand-new saves before reaching old_anchor.
-    pages: dict[str | None, SavedIndexPage | Exception] = {
-        None: SavedIndexPage(items=[_item("new_1", "bob")], next_max_id="GAP_1", more_available=True),
-        "GAP_1": SavedIndexPage(items=[_item("new_2", "bob")], next_max_id="GAP_2", more_available=True),
-        "GAP_2": SavedIndexPage(
-            items=[_item("new_3", "charlie"), _item("old_anchor", "alice")],
-            next_max_id="OLD_NEXT",
-            more_available=True,
-        ),
-    }
-    client = FakeSavedClient(pages)
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    # Batch 1 fetches head pages 1 and 2, hits max_head_requests_per_batch=2, persists head_gap_cursor="GAP_2".
-    await svc.trigger_tick(_session("99"))
-    await svc.wait_for_batch()
-    assert store.get_or_create_saved_index_state("99").head_gap_cursor == "GAP_2"
-    assert svc.get_summary("99").indexed_count == 3  # old_anchor, new_1, new_2
-
-    # Batch 2 resumes head_gap_cursor="GAP_2", captures new_3, hits old_anchor, clears head_gap_cursor.
-    clock.advance(minutes=35)
-    await svc.trigger_tick(_session("99"))
-    await svc.wait_for_batch()
+    assert _cursors(client) == [None, "N2", "N3", "GAP_OF_BURST_1", "DEEP"]
+    assert svc.get_summary("99").indexed_count == 7
     assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
-    assert svc.get_summary("99").indexed_count == 4  # and new_3
 
 
-async def test_concurrent_trigger_tick_during_account_switch_spawns_only_one_batch(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "dead_page", [EXPIRED_CURSOR, _page(next_max_id="DEAD")], ids=["expired", "repeats itself"]
+)
+async def test_dead_gap_cursor_restarts_the_history_because_its_posts_are_missing(
+    tmp_path: Path, dead_page: SavedIndexPage | Exception
 ) -> None:
     store = RunStore(tmp_path / "runs.db")
     clock = FakeClock()
-    a_entered = asyncio.Event()
-    b_started_count = 0
+    store.upsert_saved_index_items("99", [_item("old", "alice")])
+    store.update_saved_index_state("99", head_gap_cursor="OLDER_GAP\nDEAD", tail_complete=True)
+    store.record_saved_index_request("99", "head", now_iso=clock().isoformat())
+    client = FakeSavedClient({"DEAD": dead_page, None: _page(_item("in_gap", "bob"))})
+    svc = _service(store, client, clock)
 
-    async def _on_fetch_a(_cur: str | None, _cnt: int) -> None:
-        a_entered.set()
-        await asyncio.sleep(10.0)
+    await _ticks(svc, clock, 1)
+    assert svc.get_summary("99").tail_complete is False
+    await _ticks(svc, clock, 1, hours=1)
 
-    async def _on_fetch_b(_cur: str | None, _cnt: int) -> None:
-        nonlocal b_started_count
-        b_started_count += 1
-        await asyncio.sleep(0.05)
-
-    client_a = FakeSavedClient(
-        {None: SavedIndexPage(items=[_item("a1", "auth_a")], next_max_id=None, more_available=False)},
-        on_fetch=_on_fetch_a,
-    )
-
-    def _factory(s: SessionCookies) -> FakeSavedClient:
-        if s.cookies.get("ds_user_id") == "11":
-            return client_a
-        return FakeSavedClient(
-            {None: SavedIndexPage(items=[_item("b1", "auth_b")], next_max_id=None, more_available=False)},
-            on_fetch=_on_fetch_b,
-        )
-
-    svc = SavedIndexService(
-        store=store,
-        client_factory=_factory,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    first = await svc.trigger_tick(_session("11"))
-    assert first.started is True
-    await asyncio.wait_for(a_entered.wait(), timeout=2.0)
-
-    r1, r2 = await asyncio.gather(
-        svc.trigger_tick(_session("22")),
-        svc.trigger_tick(_session("22")),
-    )
-    await svc.wait_for_batch()
-
-    assert sorted([r1.started, r2.started]) == [False, True]
-    rejected = r1 if not r1.started else r2
-    assert rejected.reason in {"already_running", "min_batch_gap"}
-    assert b_started_count == 1
+    assert _cursors(client) == ["DEAD", None]
+    assert svc.get_summary("99").tail_complete is True
 
 
-async def test_head_only_sync_and_expired_cooldown_clear_stale_last_error(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "runs.db")
+async def test_expired_pause_clears_its_error_also_when_the_index_is_off(tmp_path: Path) -> None:
     clock = FakeClock()
-    store.get_or_create_saved_index_state("99", "me")
-    store.upsert_saved_index_items("99", [_item("k1", "alice")])
-    store.update_saved_index_state(
-        "99",
-        tail_complete=True,
-        last_error="Błąd połączenia sieciowego: timeout",
-        last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
-    )
-
-    client = FakeSavedClient(
-        {
-            None: SavedIndexPage(
-                items=[_item("k1", "alice")],
-                next_max_id=None,
-                more_available=False,
-            )
-        }
-    )
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    res = await svc.trigger_tick(_session("99"))
-    assert res.started is True
-    await svc.wait_for_batch()
-    assert svc.get_summary("99").last_error is None
-
-    # An expired pause clears its error also when the index is off.
+    svc = _service(RunStore(tmp_path / "runs.db"), FakeSavedClient({}), clock)
     svc.record_safety_cooldown("99", "HTTP 429 rate limit")
     await svc.set_auto_enabled("99", False)
     assert svc.get_summary("99").cooldown_until is not None
@@ -729,130 +455,90 @@ async def test_head_only_sync_and_expired_cooldown_clear_stale_last_error(
     assert after_expiry.last_error is None
 
 
-async def test_second_burst_of_new_saves_keeps_the_gap_left_by_the_first(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    clock = FakeClock()
-    store.upsert_saved_index_items("99", [_item("old", "alice"), _item("burst1_top", "bob")])
-    store.update_saved_index_state(
-        "99",
-        head_gap_cursor="GAP_OF_BURST_1",
-        tail_complete=True,
-        last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
-    )
-    client = FakeSavedClient(
-        {
-            None: SavedIndexPage(items=[_item("n1", "bob")], next_max_id="N2", more_available=True),
-            "N2": SavedIndexPage(items=[_item("n2", "bob")], next_max_id="N3", more_available=True),
-            "N3": SavedIndexPage(
-                items=[_item("n3", "bob"), _item("burst1_top", "bob")],
-                next_max_id="X",
-                more_available=True,
-            ),
-            "GAP_OF_BURST_1": SavedIndexPage(
-                items=[_item("burst1_rest", "bob"), _item("old", "alice")],
-                next_max_id="Y",
-                more_available=True,
-            ),
-        }
-    )
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    for _ in range(2):
-        await svc.trigger_tick(_session("99"))
-        await svc.wait_for_batch()
-        clock.advance(minutes=35)
-
-    assert store.get_saved_index_known_pks("99", ["n3", "burst1_rest"]) == {"n3", "burst1_rest"}
-    assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
-
-
-async def test_dead_gap_cursor_is_dropped_and_does_not_block_the_older_history(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    clock = FakeClock()
-    store.upsert_saved_index_items("99", [_item("new", "bob"), _item("old", "alice")])
-    store.update_saved_index_state(
-        "99",
-        head_gap_cursor="OLDER_GAP\nDEAD_GAP",
-        tail_cursor="DEEP",
-        last_batch_at=(clock() - timedelta(hours=1)).isoformat(),
-    )
-    client = FakeSavedClient(
-        {
-            None: SavedIndexPage(items=[_item("new", "bob")], next_max_id="X", more_available=True),
-            "DEAD_GAP": InstagramSafetyAbort(
-                AbortCode.NETWORK_ERROR, "Instagram zwrócił nieoczekiwany błąd (HTTP 400: fail)."
-            ),
-            "OLDER_GAP": SavedIndexPage(
-                items=[_item("in_gap", "bob"), _item("old", "alice")],
-                next_max_id="Y",
-                more_available=True,
-            ),
-            "DEEP": SavedIndexPage(items=[_item("deep", "eve")], next_max_id=None, more_available=False),
-        }
-    )
-    svc = SavedIndexService(
-        store=store,
-        client_factory=lambda _s: client,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-
-    await svc.trigger_tick(_session("99"))
-    await svc.wait_for_batch()
-
-    assert [cur for cur, _ in client.calls] == [None, "DEAD_GAP", "OLDER_GAP", "DEEP"]
-    assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
-    assert svc.get_summary("99").tail_complete is True
-
-
 async def test_posts_added_by_a_scan_do_not_hide_newer_saves_from_the_background_index(
     tmp_path: Path,
 ) -> None:
     store = RunStore(tmp_path / "runs.db")
     clock = FakeClock()
     store.upsert_saved_index_items("99", [_item("scanned", "alice")], from_scan=True)
-    pages: dict[str | None, SavedIndexPage | Exception] = {
-        None: SavedIndexPage(items=[_item("new", "bob"), _item("old", "bob")], next_max_id=None, more_available=False),
-    }
-    clients: list[FakeSavedClient] = []
+    client = FakeSavedClient({None: _page(_item("new", "bob"), _item("old", "bob"))})
+    svc = _service(store, client, clock)
+    await _tick(svc)
+    assert svc.get_summary("99").tail_complete is True
 
-    def _factory(_session: SessionCookies) -> FakeSavedClient:
-        clients.append(FakeSavedClient(pages))
-        return clients[-1]
-
-    svc = SavedIndexService(
-        store=store,
-        client_factory=_factory,
-        has_active_scan=lambda: False,
-        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
-        sleep_fn=_no_sleep,
-        now_fn=clock,
-    )
-    await svc.trigger_tick(_session("99"))
-    await svc.wait_for_batch()
-    # A scan is not a first batch, so the list is read once from the top and not twice.
-    assert clients[0].calls == [(None, 50)]
-    assert svc.get_summary("99").indexed_count == 3
-
-    pages[None] = SavedIndexPage(items=[_item("n1", "bob"), _item("scanned", "alice")], next_max_id="P2", more_available=True)
-    pages["P2"] = SavedIndexPage(items=[_item("n2", "bob"), _item("new", "bob")], next_max_id="P3", more_available=True)
-    clock.advance(minutes=30)
-    await svc.trigger_tick(_session("99"))
-    await svc.wait_for_batch()
-    assert [cursor for cursor, _count in clients[1].calls] == [None, "P2"]
+    client.pages[None] = _page(_item("n1", "bob"), _item("scanned", "alice"), next_max_id="P2")
+    client.pages["P2"] = _page(_item("n2", "bob"), _item("new", "bob"), next_max_id="P3")
+    await _ticks(svc, clock, 1, hours=3)
+    await _ticks(svc, clock, 1)
+    assert _cursors(client) == [None, None, "P2"]
     assert svc.get_summary("99").indexed_count == 5
     # The list has now shown this post too, so from here on it counts as known.
     assert store.get_saved_index_known_pks("99", ["scanned"]) == {"scanned"}
     store.upsert_saved_index_items("99", [_item("scanned", "alice")], from_scan=True)
     assert store.get_saved_index_known_pks("99", ["scanned"]) == {"scanned"}
+
+
+def _complete_index(store: RunStore, total: int = 2) -> None:
+    store.upsert_saved_index_items("99", [_item("k1", "alice"), _item("k2", "bob")])
+    store.update_saved_index_state("99", tail_complete=True, total_saved_count=total)
+
+
+async def test_a_scan_reads_new_saves_down_to_the_first_known_post(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    _complete_index(store, total=4)
+    client = FakeSavedClient(
+        {
+            None: _page(_item("n1", "eve"), next_max_id="G"),
+            "G": _page(_item("n2", "eve"), _item("k1", "alice"), next_max_id="X"),
+        }
+    )
+    svc = _service(store, client, FakeClock())
+
+    assert await svc.read_new_posts("99", client.fetch_saved_posts_page) is True
+    assert _cursors(client) == [None, "G"]
+    assert store.get_saved_index_known_pks("99", ["n1", "n2"]) == {"n1", "n2"}
+    assert svc.get_summary("99").requests_last_24h == 2
+
+
+@pytest.mark.parametrize(
+    ("change", "requests"),
+    [
+        ({"tail_complete": False, "tail_cursor": "DEEP"}, 0),
+        ({"total_saved_count": None}, 1),
+        ({"total_saved_count": 3}, 1),  # the list ended after 2 of 3 posts
+    ],
+    ids=["history not read", "total unknown", "list cut short"],
+)
+async def test_an_index_with_missing_posts_is_not_complete(
+    tmp_path: Path, change: dict[str, Any], requests: int
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    _complete_index(store)
+    store.update_saved_index_state("99", **change)
+    client = FakeSavedClient({None: _page(_item("k1", "alice"), _item("k2", "bob"))})
+    svc = _service(store, client, FakeClock())
+
+    assert await svc.read_new_posts("99", client.fetch_saved_posts_page) is False
+    assert len(client.calls) == requests
+
+
+@pytest.mark.parametrize(
+    "dead_page", [EXPIRED_CURSOR, _page(next_max_id="DEAD")], ids=["expired", "repeats itself"]
+)
+async def test_a_scan_goes_on_without_the_index_when_its_list_fails(
+    tmp_path: Path, dead_page: SavedIndexPage | Exception
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    _complete_index(store)
+    client = FakeSavedClient(
+        {None: _page(_item("n1", "eve"), next_max_id="DEAD"), "DEAD": dead_page}
+    )
+    svc = _service(store, client, FakeClock())
+
+    assert await svc.read_new_posts("99", client.fetch_saved_posts_page) is False
+    assert svc.get_summary("99").tail_complete is False
+
+    client.pages[None] = InstagramSafetyAbort(AbortCode.RATE_LIMITED, "HTTP 429")
+    store.update_saved_index_state("99", tail_complete=True)
+    with pytest.raises(InstagramSafetyAbort):
+        await svc.read_new_posts("99", client.fetch_saved_posts_page)
