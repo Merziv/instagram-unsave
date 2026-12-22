@@ -1,6 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "../App";
 import * as api from "../api";
@@ -23,10 +31,23 @@ vi.mock("../api", () => ({
   stopRun: vi.fn(),
   resumeRun: vi.fn(),
   verifyRun: vi.fn(),
+  unsaveSelected: vi.fn(),
+  estimateUnsave: vi.fn(),
+  openPost: vi.fn(),
+  deleteRun: vi.fn(),
+  downloadPost: vi.fn(),
+  refreshLinks: vi.fn(),
+  getDownloadFolder: vi.fn(() => Promise.resolve({ folder: "D:\\Foto" })),
+  chooseDownloadFolder: vi.fn(),
   subscribeRunEvents: vi.fn(),
 }));
 
 const mockedApi = vi.mocked(api);
+
+// jsdom has the dialog element but not this method.
+HTMLDialogElement.prototype.showModal = function showModal() {
+  this.open = true;
+};
 
 function makeRunningReport(overrides: Partial<RunReport> = {}): RunReport {
   return {
@@ -37,12 +58,15 @@ function makeRunningReport(overrides: Partial<RunReport> = {}): RunReport {
     phase: "initializing",
     safety_preset: "conservative",
     verify_after: true,
+    review: false,
+    can_select: false,
     scanned_posts: 0,
     scanned_reels: 0,
     initial_saved: { total: 0, posts: 0, reels: 0 },
     current_saved: { total: 0, posts: 0, reels: 0 },
     unsaved_items: [],
     remaining_items: [],
+    kept_items: [],
     verification: {
       status: "pending",
       verified_saved: null,
@@ -244,6 +268,7 @@ describe("App", () => {
         container: null,
         safety_preset: "conservative",
         verify_after: true,
+        review: false,
       });
     });
 
@@ -464,6 +489,7 @@ describe("App", () => {
     });
 
     const stopBtn = await screen.findByRole("button", { name: /Zatrzymaj bezpiecznie/i });
+    expect(screen.queryByRole("button", { name: /Usuń z historii/ })).not.toBeInTheDocument();
     await user.click(stopBtn);
     await waitFor(() => {
       expect(mockedApi.stopRun).toHaveBeenCalledWith("run-prev");
@@ -830,5 +856,319 @@ describe("App", () => {
     // Cross-account summary from tick must be ignored; own_author stays visible.
     expect(screen.getByRole("button", { name: /@own_author/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /@leaked_author/i })).not.toBeInTheDocument();
+  });
+
+  it("opens posts of the report in Firefox, not in the app window", async () => {
+    const user = userEvent.setup();
+    mockedApi.listRuns.mockResolvedValue([makeSuccessReport()]);
+    mockedApi.openPost.mockResolvedValue({ ok: true });
+    render(<App />);
+    await screen.findByTestId("session-valid");
+    await user.click(await screen.findByRole("button", { name: /@target_user/ }));
+    const link = screen.getByRole("link", { name: "https://www.instagram.com/reel/REEL1/" });
+
+    // fireEvent returns false when the page itself does not follow the link.
+    expect(fireEvent.click(link)).toBe(false);
+    expect(mockedApi.openPost).toHaveBeenCalledWith(
+      "https://www.instagram.com/reel/REEL1/",
+      "default-release"
+    );
+    fireEvent(link, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
+    expect(mockedApi.openPost).toHaveBeenCalledTimes(2);
+    fireEvent(link, new MouseEvent("auxclick", { bubbles: true, button: 2 }));
+    expect(mockedApi.openPost).toHaveBeenCalledTimes(2);
+  });
+
+  it("scans for a choice, opens the picker, and unsaves only the picked items", async () => {
+    const user = userEvent.setup();
+    const found = (pk: string) => ({
+      media_pk: pk,
+      code: `C${pk}`,
+      kind: "post" as const,
+      url: `https://www.instagram.com/p/C${pk}/`,
+      initial_saved: true,
+      current_saved: true,
+      status: "detected_not_attempted" as const,
+      error_reason: null,
+      thumbnail_url: null,
+    });
+    const waiting = makeRunningReport({
+      status: "success",
+      phase: "review",
+      review: true,
+      can_select: true,
+      initial_saved: { total: 2, posts: 2, reels: 0 },
+      current_saved: { total: 2, posts: 2, reels: 0 },
+      kept_items: [found("1"), found("2")],
+    });
+    mockedApi.startRun.mockResolvedValue(makeRunningReport({ review: true }));
+    mockedApi.unsaveSelected.mockResolvedValue(makeRunningReport({ review: true }));
+    mockedApi.estimateUnsave.mockResolvedValue({ seconds: 20 });
+    let emit: (event: RunEvent) => void = () => undefined;
+    mockedApi.subscribeRunEvents.mockImplementation((_id, onEvent) => {
+      emit = onEvent;
+      return () => undefined;
+    });
+
+    render(<App />);
+    await screen.findByTestId("session-valid");
+    await user.type(screen.getByLabelText("Konto docelowe"), "creator");
+    await user.click(screen.getByLabelText("Weryfikuj wynik (read-only)"));
+    await user.click(screen.getByRole("button", { name: "Skanuj i wybierz" }));
+    expect(mockedApi.startRun).toHaveBeenCalledWith(
+      expect.objectContaining({ target_username: "creator", review: true })
+    );
+
+    act(() =>
+      emit({
+        run_id: "run-100",
+        event_type: "done",
+        phase: "review",
+        status: "success",
+        message: "",
+        scanned_posts: 10,
+        scanned_reels: 0,
+        detected_saved: 2,
+        unsaved_count: 0,
+        failed_count: 0,
+        cooldown_seconds: null,
+        report: waiting,
+      })
+    );
+
+    mockedApi.openPost.mockRejectedValueOnce(new Error("Nie znaleziono Firefoksa."));
+    await user.click((await screen.findAllByRole("link", { name: "Otwórz" }))[0]);
+    expect(mockedApi.openPost).toHaveBeenCalledWith(
+      "https://www.instagram.com/p/C1/",
+      "default-release"
+    );
+    const picker = screen.getByRole("main", { name: "Wybór postów do usunięcia" });
+    expect(await within(picker).findByText("Nie znaleziono Firefoksa.")).toBeVisible();
+
+    await user.click(await screen.findByRole("button", { name: /C2$/ }));
+    // Leaving the picker must not lose the choice or the form settings.
+    await user.click(screen.getByRole("button", { name: "Wróć" }));
+    expect(screen.getByLabelText("Weryfikuj wynik (read-only)")).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Otwórz galerię (2)" }));
+    expect(screen.getByText("Zaznaczono 1 z 2")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Usuń zaznaczone (1)" }));
+    await user.click(screen.getByRole("button", { name: "Tak, usuń (1)" }));
+    expect(mockedApi.unsaveSelected).toHaveBeenCalledExactlyOnceWith(
+      "run-100",
+      ["2"],
+      "default-release",
+      null
+    );
+    expect(await screen.findByLabelText("Postęp operacji na żywo")).toBeInTheDocument();
+  });
+
+  it("opens a post in Firefox from the large view and shows the error there", async () => {
+    const user = userEvent.setup();
+    mockedApi.listRuns.mockResolvedValue([
+      makeSuccessReport({
+        can_select: true,
+        kept_items: [
+          {
+            media_pk: "1",
+            code: "C1",
+            kind: "post",
+            url: "https://www.instagram.com/p/C1/",
+            initial_saved: true,
+            current_saved: true,
+            status: "detected_not_attempted",
+            error_reason: null,
+            thumbnail_url: "https://x.fbcdn.net/1.jpg",
+          },
+        ],
+      }),
+    ]);
+    mockedApi.openPost.mockRejectedValueOnce(new Error("Nie znaleziono Firefoksa."));
+    render(<App />);
+    await screen.findByTestId("session-valid");
+    await user.click(await screen.findByRole("button", { name: /Otwórz galerię/ }));
+    await user.click(screen.getByRole("button", { name: "Powiększ" }));
+
+    const dialog = screen.getByRole("dialog");
+    await user.click(within(dialog).getByRole("link", { name: "Otwórz w Firefoksie" }));
+    expect(mockedApi.openPost).toHaveBeenCalledExactlyOnceWith(
+      "https://www.instagram.com/p/C1/",
+      "default-release"
+    );
+    expect(await within(dialog).findByText("Nie znaleziono Firefoksa.")).toBeInTheDocument();
+  });
+
+  it("puts refreshed links into the open gallery and keeps the order of the history", async () => {
+    const user = userEvent.setup();
+    const scan = (thumbnail: string | null) =>
+      makeSuccessReport({
+        run_id: "run-b",
+        can_select: true,
+        kept_items: [
+          {
+            media_pk: "1",
+            code: "C1",
+            kind: "post",
+            url: "https://www.instagram.com/p/C1/",
+            initial_saved: true,
+            current_saved: true,
+            status: "detected_not_attempted",
+            error_reason: null,
+            thumbnail_url: thumbnail,
+          },
+        ],
+      });
+    mockedApi.listRuns.mockResolvedValue([
+      makeSuccessReport({ run_id: "run-a", target_username: "first" }),
+      scan(null),
+    ]);
+    mockedApi.refreshLinks.mockResolvedValue(scan("https://x.fbcdn.net/new.jpg"));
+    render(<App />);
+    await screen.findByTestId("session-valid");
+    await user.click(screen.getByRole("button", { name: /@target_user/ }));
+    await user.click(screen.getByRole("button", { name: /Otwórz galerię/ }));
+    await user.click(screen.getByRole("button", { name: "Odśwież" }));
+
+    expect(mockedApi.refreshLinks).toHaveBeenCalledExactlyOnceWith("run-b", "1", "default-release", null);
+    expect(await screen.findByRole("button", { name: "Powiększ" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Wróć/ }));
+    const names = screen.getAllByRole("button", { name: /^Usuń z historii/ }).map((b) => b.getAttribute("aria-label"));
+    expect(names[0]).toBe("Usuń z historii: first");
+  });
+
+  it("keeps the picker open with the choice when unsaving could not start", async () => {
+    const user = userEvent.setup();
+    mockedApi.listRuns.mockResolvedValue([
+      makeRunningReport({
+        status: "failed",
+        phase: "aborted",
+        review: true,
+        can_select: true,
+        remaining_items: [
+          {
+            media_pk: "7",
+            code: "C7",
+            kind: "post",
+            url: "https://www.instagram.com/p/C7/",
+            initial_saved: true,
+            current_saved: true,
+            status: "detected_not_attempted",
+            error_reason: null,
+          },
+        ],
+      }),
+    ]);
+    mockedApi.estimateUnsave.mockResolvedValue({ seconds: 20 });
+    mockedApi.unsaveSelected.mockRejectedValue(new Error("Inna operacja jest już w toku."));
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Otwórz galerię (1)" }));
+    // Picked before the stop, so it is still picked.
+    await user.click(screen.getByRole("button", { name: "Usuń zaznaczone (1)" }));
+    await user.click(screen.getByRole("button", { name: "Tak, usuń (1)" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Inna operacja jest już w toku.");
+    expect(screen.getByRole("button", { name: "Tak, usuń (1)" })).toBeEnabled();
+  });
+
+  it.each([
+    { owner: "42", name: "other_user", shown: /Skan z konta @other_user/ },
+    { owner: "42", name: null, shown: /Skan z konta 42/ },
+    { owner: "99", name: "logged_user", shown: null },
+    { owner: null, name: null, shown: null },
+  ])("allows unsaving only to the account of the scan: $owner $name", async ({ owner, name, shown }) => {
+    const user = userEvent.setup();
+    mockedApi.listRuns.mockResolvedValue([
+      makeRunningReport({
+        status: "failed",
+        phase: "aborted",
+        review: true,
+        can_select: true,
+        resumable: true,
+        viewer_user_id: owner,
+        viewer_username: name,
+        unsaved_items: makeSuccessReport().unsaved_items,
+        remaining_items: [
+          {
+            media_pk: "7",
+            code: "C7",
+            kind: "post",
+            url: "https://www.instagram.com/p/C7/",
+            initial_saved: true,
+            current_saved: true,
+            status: "detected_not_attempted",
+            error_reason: null,
+          },
+        ],
+      }),
+    ]);
+    mockedApi.estimateUnsave.mockResolvedValue({ seconds: 20 });
+    const expectEnabled = (label: string, enabled: boolean) =>
+      expect((screen.getByRole("button", { name: label }) as HTMLButtonElement).disabled).toBe(!enabled);
+    const expectNote = () =>
+      shown
+        ? expect(screen.getAllByText(shown).length).toBeGreaterThan(0)
+        : expect(screen.queryByText(/Skan z konta/)).not.toBeInTheDocument();
+
+    render(<App />);
+    await screen.findByTestId("session-valid");
+    expectNote();
+    expectEnabled("Wznów od punktu zatrzymania", !shown);
+    expectEnabled("Zweryfikuj ponownie (read-only)", !shown);
+
+    await user.click(screen.getByRole("button", { name: "Otwórz galerię (1)" }));
+    const gallery = within(screen.getByRole("main", { name: "Wybór postów do usunięcia" }));
+    if (shown) {
+      expect(gallery.getByText(shown)).toBeInTheDocument();
+    }
+    expectEnabled("Usuń zaznaczone (1)", !shown);
+    expectEnabled("Usuń wszystkie (1)", !shown);
+    expectEnabled("Pobierz zaznaczone (1)", true);
+  });
+
+  it("deletes a run from the history only after a confirmation", async () => {
+    const user = userEvent.setup();
+    mockedApi.listRuns.mockResolvedValue([
+      makeSuccessReport({ run_id: "run-a", target_username: "first" }),
+      makeSuccessReport({ run_id: "run-b", target_username: "second" }),
+    ]);
+    mockedApi.deleteRun.mockRejectedValueOnce(new Error("Ta operacja jest w toku."));
+    mockedApi.deleteRun.mockResolvedValueOnce({ deleted: true });
+    render(<App />);
+    expect(await screen.findByText("Raport: @first")).toBeInTheDocument();
+
+    const askToDelete = () => user.click(screen.getByRole("button", { name: "Usuń z historii: first" }));
+    await askToDelete();
+    expect(screen.getByText(/Indeks autorów i zapisane na Instagramie zostają/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Anuluj" }));
+    expect(mockedApi.deleteRun).not.toHaveBeenCalled();
+
+    await askToDelete();
+    await user.click(screen.getByRole("button", { name: "Usuń" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Ta operacja jest w toku.");
+    expect(screen.getByRole("button", { name: /@first/ })).toBeInTheDocument();
+
+    await askToDelete();
+    await user.click(screen.getByRole("button", { name: "Usuń" }));
+    expect(await screen.findByText("Raport: @second")).toBeInTheDocument();
+    expect(mockedApi.deleteRun).toHaveBeenLastCalledWith("run-a");
+    expect(screen.queryByRole("button", { name: /@first/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("offers every indexed author as a hint in the target field", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+    await screen.findByTestId("session-valid");
+    const summary = await mockedApi.getSavedIndex.mock.results[0]?.value;
+    mockedApi.getSavedIndex.mockResolvedValue({
+      ...summary,
+      top_authors: [{ username: "rare_author", total: 1, posts: 1, reels: 0 }],
+    });
+
+    await user.click(screen.getByLabelText("Konto docelowe"));
+    await waitFor(() =>
+      expect(container.querySelector('datalist option[value="rare_author"]')).not.toBeNull()
+    );
+    expect(mockedApi.getSavedIndex).toHaveBeenLastCalledWith("99", 10000);
   });
 });

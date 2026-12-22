@@ -243,7 +243,6 @@ class SavedIndexService:
                     viewer_user_id=viewer_user_id,
                     session=session,
                     cancel_event=cancel_event,
-                    initial_indexed_count=summary_before.indexed_count,
                 )
             )
             self._active_task = task
@@ -288,7 +287,6 @@ class SavedIndexService:
         viewer_user_id: str,
         session: SessionCookies,
         cancel_event: asyncio.Event,
-        initial_indexed_count: int,
     ) -> None:
         current_task = asyncio.current_task()
         client = self._client_factory(session)
@@ -330,8 +328,8 @@ class SavedIndexService:
                     cancel_event,
                 )
 
-            # Phase A: Head sync (only when we already have indexed items; first batch starts tail from page 1).
-            if initial_indexed_count > 0 and batch_requests < batch_budget:
+            # Phase A: Head sync, only after the saved list was read before. The first batch starts the tail from page 1.
+            if self._store.has_items_from_saved_list(viewer_user_id):
                 # Phase A1: Catch brand-new saves from top of feed.
                 head_cursor: str | None = None
                 head_pages = 0

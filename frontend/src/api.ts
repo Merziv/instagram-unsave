@@ -1,6 +1,7 @@
 import type {
   AppInfo,
   FirefoxProfileInfo,
+  PostDownload,
   RunCreateRequest,
   RunEvent,
   RunReport,
@@ -201,6 +202,99 @@ export async function verifyRun(
   return apiFetch<RunReport>(`/api/runs/${encodeURIComponent(runId)}/verify`, {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function unsaveSelected(
+  runId: string,
+  mediaPks: string[],
+  profile?: string | null,
+  container?: string | null
+): Promise<RunReport> {
+  return apiFetch<RunReport>(`/api/runs/${encodeURIComponent(runId)}/unsave`, {
+    method: "POST",
+    body: JSON.stringify({
+      media_pks: mediaPks,
+      profile: profile ?? null,
+      container: container ?? null,
+    }),
+  });
+}
+
+/** Reads the links of one post from Instagram again. Takes about 10 s and two requests. */
+export async function refreshLinks(
+  runId: string,
+  mediaPk: string,
+  profile?: string | null,
+  container?: string | null
+): Promise<RunReport> {
+  return apiFetch<RunReport>(
+    `/api/runs/${encodeURIComponent(runId)}/refresh-links/${encodeURIComponent(mediaPk)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ profile: profile ?? null, container: container ?? null }),
+    }
+  );
+}
+
+export async function estimateUnsave(
+  runId: string,
+  count: number
+): Promise<{ seconds: number }> {
+  return apiFetch<{ seconds: number }>(
+    `/api/runs/${encodeURIComponent(runId)}/estimate?count=${count}`
+  );
+}
+
+export async function deleteRun(runId: string): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(`/api/runs/${encodeURIComponent(runId)}/delete`, {
+    method: "POST",
+  });
+}
+
+/** Without `file`, the number of one photo or video counted from 1, the whole post is saved. */
+export async function downloadPost(
+  runId: string,
+  mediaPk: string,
+  file?: number
+): Promise<PostDownload> {
+  return apiFetch<PostDownload>(
+    `/api/runs/${encodeURIComponent(runId)}/download/${encodeURIComponent(mediaPk)}${
+      file === undefined ? "" : `?file=${file}`
+    }`,
+    { method: "POST" }
+  );
+}
+
+/** Opens one downloaded file, or the folder of the scanned account when no post is given. */
+export async function openDownload(
+  runId: string,
+  mediaPk?: string,
+  file = 1
+): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>(
+    `/api/runs/${encodeURIComponent(runId)}/open-download${
+      mediaPk === undefined ? "" : `?media_pk=${encodeURIComponent(mediaPk)}&file=${file}`
+    }`,
+    { method: "POST" }
+  );
+}
+
+export async function getDownloadFolder(): Promise<{ folder: string }> {
+  return apiFetch<{ folder: string }>("/api/download-folder");
+}
+
+export async function chooseDownloadFolder(): Promise<{ folder: string }> {
+  return apiFetch<{ folder: string }>("/api/download-folder/choose", { method: "POST" });
+}
+
+export async function openPost(
+  url: string,
+  profile?: string | null
+): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>("/api/open-post", {
+    method: "POST",
+    body: JSON.stringify({ url, profile: profile ?? null }),
   });
 }
 

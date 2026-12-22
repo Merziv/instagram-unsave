@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TypeVar
 
@@ -24,6 +25,7 @@ from backend.app.models import (
     RunReport,
     RunStatus,
     SafetyPresetName,
+    SavedIndexItem,
     SavedItemRecord,
     SessionCookies,
     VerificationReport,
@@ -50,6 +52,18 @@ _RESUMABLE_ABORT_CODES = frozenset(
 )
 
 
+_STILL_SAVED_UPDATE = {
+    "current_saved": True,
+    "status": ItemStatus.STILL_SAVED,
+    "error_reason": "Element nadal jest zapisany po weryfikacji read-only.",
+}
+_VERIFIED_UPDATE = {
+    "current_saved": False,
+    "status": ItemStatus.UNSAVED_VERIFIED,
+    "error_reason": None,
+}
+
+
 class ActiveRunConflictError(Exception):
     """Raised when attempting to start/resume/verify while another run is active."""
 
@@ -60,6 +74,10 @@ class RunNotResumableError(Exception):
 
 class RunAccountMismatchError(Exception):
     """Raised when a run is resumed or verified with a different Instagram account."""
+
+
+class HourlyLimitError(Exception):
+    """Raised when a single request would have to wait for the hourly limit."""
 
 
 class _UserCancelledError(Exception):
@@ -164,10 +182,12 @@ class UnsaveService:
         session: SessionCookies,
         safety_preset: SafetyPresetName,
         verify_after: bool = True,
+        *,
+        review: bool = False,
     ) -> str:
         self._ensure_no_active_run()
         run_id = self._store.create_run(
-            target_username, safety_preset, verify_after, _viewer_user_id(session)
+            target_username, safety_preset, verify_after, _viewer_user_id(session), review=review
         )
         self._launch_task(run_id, self._execute_scan_and_unsave(run_id, session))
         return run_id
@@ -181,8 +201,95 @@ class UnsaveService:
             raise RunNotResumableError(
                 "Tej operacji nie można wznowić (została już zakończona lub zatrzymana ze względów bezpieczeństwa konta)."
             )
+        self._ensure_same_account(self._store.get_checkpoint(run_id), session)
+        return self._restart(run_id, session)
+
+    def start_unsave_selected(
+        self, run_id: str, media_pks: Sequence[str], session: SessionCookies
+    ) -> str:
+        """Unsave only the given items of a finished review scan."""
+        self._ensure_no_active_run()
+        report = self._store.get_report(run_id)
+        if report is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+        if not report.can_select:
+            raise RunNotResumableError(
+                "W tej operacji nie można teraz wybierać postów do usunięcia "
+                "(skan nie jest zakończony albo zatrzymano ją ze względów bezpieczeństwa konta)."
+            )
+        self._ensure_same_account(self._store.get_checkpoint(run_id), session)
+        if not self._store.select_items(run_id, media_pks):
+            raise RunNotResumableError("Zaznaczone posty zostały już usunięte z zapisanych.")
+        return self._restart(run_id, session)
+
+    async def refresh_links(self, run_id: str, media_pk: str, session: SessionCookies) -> None:
+        """Read the photo and video links of one post again, because they expire after a few days."""
+        self._ensure_no_active_run()
+        report = self._store.get_report(run_id)
+        if report is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+        items = (*report.remaining_items, *report.kept_items)
+        item = next((i for i in items if i.media_pk == media_pk), None)
+        if item is None or not report.can_select:
+            raise RunNotResumableError(
+                "Nie można odświeżyć linków tego posta (nie ma go w galerii albo operację "
+                "zatrzymano ze względów bezpieczeństwa konta)."
+            )
+        self._ensure_same_account(self._store.get_checkpoint(run_id), session)
+        # As the active task it keeps scans, the author index and app updates away until it ends.
+        self._active_run_id = run_id
+        self._active_task = asyncio.create_task(
+            self._read_links(run_id, item, report.safety_preset, session)
+        )
+        await self._active_task
+
+    async def _read_links(
+        self,
+        run_id: str,
+        item: SavedItemRecord,
+        safety_preset: SafetyPresetName,
+        session: SessionCookies,
+    ) -> None:
+        client = self._client_factory(session)
+        governor = self._governor_factory(safety_preset)
+
+        async def refuse_long_wait(seconds: float, _message: str) -> None:
+            raise HourlyLimitError(
+                "Limit zapytań na godzinę jest wykorzystany. "
+                f"Spróbuj za {math.ceil(seconds / 60)} min."
+            )
+
+        async def wait_for_turn(_is_write: bool) -> None:
+            await governor.wait_before_read(on_cooldown=refuse_long_wait)
+
+        # A new client first loads a page for its tokens, so one refresh takes two requests.
+        client.before_extra_request = wait_for_turn
+        try:
+            await wait_for_turn(False)
+            _is_saved, media = await client.fetch_media_details(item.code)
+        except InstagramSafetyAbort as exc:
+            self._notify_account_alarm(_viewer_user_id(session), exc)
+            raise
+        finally:
+            await client.aclose()
+        if not media:
+            raise InstagramSafetyAbort(
+                AbortCode.NETWORK_ERROR, "Instagram nie podał linków do tego posta."
+            )
+        image = next((file.image for file in media if file.image), item.thumbnail_url)
+        self._store.upsert_saved_item(
+            run_id, item.model_copy(update={"thumbnail_url": image, "media": media})
+        )
+
+    async def estimate_unsave_seconds(self, run_id: str, count: int) -> float:
+        """Return how long it would take to unsave (and check) this many items of a run."""
         checkpoint = self._store.get_checkpoint(run_id)
-        self._ensure_same_account(checkpoint, session)
+        return await self._governor_factory(checkpoint.safety_preset).estimate_seconds(
+            writes=count, reads=count if checkpoint.verify_after else 0
+        )
+
+    def _restart(self, run_id: str, session: SessionCookies) -> str:
+        checkpoint = self._store.get_checkpoint(run_id)
         self._store.update_progress(
             run_id,
             status=RunStatus.RUNNING,
@@ -340,7 +447,9 @@ class UnsaveService:
         if existing is None:
             return _RunProgressState(phase=phase, viewer_user_id=viewer_user_id)
         unsaved_pks = {item.media_pk for item in existing.unsaved_items}
-        remaining_pks = {item.media_pk for item in existing.remaining_items}
+        remaining_pks = {
+            item.media_pk for item in (*existing.remaining_items, *existing.kept_items)
+        }
         return _RunProgressState(
             phase=phase,
             viewer_user_id=viewer_user_id,
@@ -440,6 +549,24 @@ class UnsaveService:
                 self._restore_phase_after_cooldown(state)
                 attempt += 1
 
+    def _record_detected(
+        self, run_id: str, item: MediaItem | SavedItemRecord, state: _RunProgressState
+    ) -> SavedItemRecord:
+        record = SavedItemRecord(
+            media_pk=item.media_pk,
+            code=item.code,
+            kind=item.kind,
+            url=item.url,
+            initial_saved=True,
+            current_saved=True,
+            status=ItemStatus.DETECTED_NOT_ATTEMPTED,
+            thumbnail_url=item.thumbnail_url,
+            media=item.media,
+        )
+        state.tracked_saved_pks.add(item.media_pk)
+        self._store.upsert_saved_item(run_id, record)
+        return record
+
     async def _unsave_item(
         self,
         run_id: str,
@@ -450,17 +577,7 @@ class UnsaveService:
         state: _RunProgressState,
     ) -> None:
         on_cooldown = self._make_cooldown_hook(run_id, state)
-        record = SavedItemRecord(
-            media_pk=item.media_pk,
-            code=item.code,
-            kind=item.kind,
-            url=item.url,
-            initial_saved=True,
-            current_saved=True,
-            status=ItemStatus.DETECTED_NOT_ATTEMPTED,
-        )
-        state.tracked_saved_pks.add(item.media_pk)
-        self._store.upsert_saved_item(run_id, record)
+        record = self._record_detected(run_id, item, state)
 
         if cancel_event.is_set():
             raise _UserCancelledError()
@@ -557,6 +674,8 @@ class UnsaveService:
         run_id: str,
         *,
         is_reels: bool,
+        review: bool,
+        target_username: str,
         target_user_id: str,
         initial_cursor: str | None,
         seen_pks: set[str],
@@ -624,13 +743,14 @@ class UnsaveService:
                         continue
 
                     if item.has_viewer_saved is None:
-                        is_saved = await self._call_read_with_backoff(
+                        is_saved, media = await self._call_read_with_backoff(
                             run_id,
-                            lambda code=item.code: client.fetch_media_saved_status(code),
+                            lambda code=item.code: client.fetch_media_details(code),
                             governor,
                             cancel_event,
                             state,
                         )
+                        item = item.model_copy(update={"media": media or item.media})
                     else:
                         is_saved = item.has_viewer_saved
 
@@ -643,6 +763,30 @@ class UnsaveService:
                             state.scanned_posts += 1
 
                     if not is_saved:
+                        continue
+
+                    if state.viewer_user_id:
+                        self._store.upsert_saved_index_items(
+                            state.viewer_user_id,
+                            [
+                                SavedIndexItem(
+                                    media_pk=item.media_pk,
+                                    code=item.code,
+                                    kind=item.kind,
+                                    author_username=item.author_username or target_username,
+                                )
+                            ],
+                            from_scan=True,
+                        )
+
+                    if review:
+                        self._record_detected(run_id, item, state)
+                        self._emit(
+                            run_id,
+                            event_type="item",
+                            message=f"Znaleziono zapisany: {item.url}",
+                            state=state,
+                        )
                         continue
 
                     await self._unsave_item(
@@ -704,6 +848,63 @@ class UnsaveService:
                 )
                 break
 
+    async def _verify_unsaved_items(
+        self,
+        run_id: str,
+        client: InstagramClient,
+        governor: RateGovernor,
+        cancel_event: asyncio.Event,
+        state: _RunProgressState,
+    ) -> VerificationReport:
+        """Read-only check of unsaved items that are not confirmed yet, one request each."""
+        # shortcut: hundreds of picked items cost more requests than reading the whole profile,
+        # worth changing when such large selections become common.
+        state.phase = RunPhase.VERIFYING
+        self._store.update_progress(run_id, phase=RunPhase.VERIFYING)
+        report = self._store.get_report(run_id)
+        attempted = [
+            item
+            for item in (*report.unsaved_items, *report.remaining_items)
+            if item.status
+            not in (ItemStatus.DETECTED_NOT_ATTEMPTED, ItemStatus.UNSAVED_VERIFIED)
+        ] if report else []
+
+        discrepancy_urls: list[str] = []
+        for number, item in enumerate(attempted, start=1):
+            self._emit(
+                run_id,
+                event_type="verification",
+                message=f"Weryfikacja read-only: {number} z {len(attempted)} zaznaczonych...",
+                state=state,
+            )
+            is_saved = await self._call_read_with_backoff(
+                run_id,
+                lambda code=item.code: client.fetch_media_saved_status(code),
+                governor,
+                cancel_event,
+                state,
+            )
+            if is_saved:
+                state.unsaved_pks.discard(item.media_pk)
+                state.failed_pks.add(item.media_pk)
+                discrepancy_urls.append(item.url)
+                update = _STILL_SAVED_UPDATE
+            else:
+                if item.media_pk not in state.unsaved_pks:
+                    self._notify_item_unsaved(state.viewer_user_id, item.media_pk)
+                state.failed_pks.discard(item.media_pk)
+                state.unsaved_pks.add(item.media_pk)
+                update = _VERIFIED_UPDATE
+            self._store.upsert_saved_item(run_id, item.model_copy(update=update))
+
+        verification = VerificationReport(
+            status=VerificationStatus.COMPLETED,
+            discrepancy_urls=discrepancy_urls,
+            verified_at=utc_now_iso(),
+        )
+        self._store.update_verification(run_id, verification)
+        return verification
+
     async def _run_verification_pass(
         self,
         run_id: str,
@@ -714,6 +915,9 @@ class UnsaveService:
         state: _RunProgressState,
     ) -> VerificationReport:
         """Read-only re-scan of posts and reels. Never issues unsave_media calls."""
+        if self._store.get_checkpoint(run_id).review:
+            return await self._verify_unsaved_items(run_id, client, governor, cancel_event, state)
+
         state.phase = RunPhase.VERIFYING
         self._store.update_progress(run_id, phase=RunPhase.VERIFYING)
         self._emit(
@@ -798,27 +1002,16 @@ class UnsaveService:
         }
 
         discrepancy_urls: list[str] = []
-        still_saved = {
-            "current_saved": True,
-            "status": ItemStatus.STILL_SAVED,
-            "error_reason": "Element nadal jest zapisany po weryfikacji read-only.",
-        }
-        verified = {
-            "current_saved": False,
-            "status": ItemStatus.UNSAVED_VERIFIED,
-            "error_reason": None,
-        }
-
         for item in existing_unsaved:
             if item.media_pk in still_saved_by_pk:
                 state.unsaved_pks.discard(item.media_pk)
                 state.failed_pks.add(item.media_pk)
                 self._store.upsert_saved_item(
-                    run_id, item.model_copy(update=still_saved)
+                    run_id, item.model_copy(update=_STILL_SAVED_UPDATE)
                 )
                 discrepancy_urls.append(item.url)
             elif item.media_pk in seen_pks:
-                self._store.upsert_saved_item(run_id, item.model_copy(update=verified))
+                self._store.upsert_saved_item(run_id, item.model_copy(update=_VERIFIED_UPDATE))
 
         for item in existing_remaining:
             if item.media_pk in still_saved_by_pk:
@@ -826,15 +1019,16 @@ class UnsaveService:
                     run_id,
                     item.model_copy(
                         update={
-                            **still_saved,
-                            "error_reason": item.error_reason or still_saved["error_reason"],
+                            **_STILL_SAVED_UPDATE,
+                            "error_reason": item.error_reason
+                            or _STILL_SAVED_UPDATE["error_reason"],
                         }
                     ),
                 )
             elif item.media_pk in seen_pks:
                 state.failed_pks.discard(item.media_pk)
                 state.unsaved_pks.add(item.media_pk)
-                self._store.upsert_saved_item(run_id, item.model_copy(update=verified))
+                self._store.upsert_saved_item(run_id, item.model_copy(update=_VERIFIED_UPDATE))
                 self._notify_item_unsaved(state.viewer_user_id, item.media_pk)
 
         for pk, media in still_saved_by_pk.items():
@@ -1044,6 +1238,9 @@ class UnsaveService:
                         ItemStatus.STILL_SAVED,
                     )
                 ]
+                if checkpoint.review and retry_candidates:
+                    state.phase = RunPhase.UNSAVING
+                    self._store.update_progress(run_id, phase=RunPhase.UNSAVING)
                 for pending_item in retry_candidates:
                     if cancel_event.is_set():
                         raise _UserCancelledError()
@@ -1057,6 +1254,8 @@ class UnsaveService:
                 await self._scan_feed_pass(
                     run_id,
                     is_reels=False,
+                    review=checkpoint.review,
+                    target_username=checkpoint.target_username,
                     target_user_id=target_user_id,
                     initial_cursor=checkpoint.posts_cursor,
                     seen_pks=seen_pks,
@@ -1070,6 +1269,8 @@ class UnsaveService:
                 await self._scan_feed_pass(
                     run_id,
                     is_reels=True,
+                    review=checkpoint.review,
+                    target_username=checkpoint.target_username,
                     target_user_id=target_user_id,
                     initial_cursor=checkpoint.reels_cursor,
                     seen_pks=seen_pks,
@@ -1078,6 +1279,13 @@ class UnsaveService:
                     cancel_event=cancel_event,
                     state=state,
                 )
+
+            scanned = self._store.get_report(run_id)
+            if scanned and scanned.kept_items and not (
+                scanned.unsaved_items or scanned.remaining_items
+            ):
+                self._store.finalize_run(run_id, RunStatus.SUCCESS, RunPhase.REVIEW)
+                return
 
             if checkpoint.verify_after:
                 try:

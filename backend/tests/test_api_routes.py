@@ -1006,3 +1006,48 @@ def test_session_check_during_a_scan_sends_nothing_to_instagram(
     if owner_known:
         assert other_account["valid"] is False
         assert "skanowanie" in other_account["error"].lower()
+
+
+def _open_post_client(tmp_path: Path) -> TestClient:
+    return TestClient(create_app(db_path=tmp_path / "runs.db", frontend_dist_dir=tmp_path / "no-dist"))
+
+
+def test_post_opens_in_the_firefox_profile_of_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[list[str]] = []
+    monkeypatch.setattr("backend.app.firefox_cookies._find_firefox", lambda: "firefox.exe")
+    monkeypatch.setattr(
+        "backend.app.firefox_cookies.subprocess.Popen", lambda cmd, **_kwargs: started.append(cmd)
+    )
+    profile = tmp_path / "abc.default-release"
+    profile.mkdir()
+    post = "https://www.instagram.com/p/Ab_c-1/"
+
+    with _open_post_client(tmp_path) as http:
+        assert http.post("/api/open-post", json={"url": post, "profile": str(profile)}).status_code == 200
+        assert started == [["firefox.exe", "-profile", str(profile), "-new-tab", post]]
+
+        for bad in (
+            "https://evil.example/p/A/",
+            "https://www.instagram.com/accounts/logout/",
+            "https://www.instagram.com/p/A/?next=x",
+            "https://www.instagram.com/p/A/\n",
+            "file:///C:/Windows/",
+            "-new-window",
+        ):
+            assert http.post("/api/open-post", json={"url": bad}).status_code == 422
+    assert len(started) == 1
+
+
+def test_open_post_tells_when_firefox_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("backend.app.firefox_cookies._find_firefox", lambda: None)
+    with _open_post_client(tmp_path) as http:
+        response = http.post(
+            "/api/open-post",
+            json={"url": "https://www.instagram.com/reel/A/", "profile": str(tmp_path)},
+        )
+    assert response.status_code == 503
+    assert "Firefoks" in response.json()["detail"]

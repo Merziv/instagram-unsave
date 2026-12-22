@@ -37,6 +37,20 @@ function makeSummary(
 }
 
 describe("TopAuthorsPanel", () => {
+  it("does not promise a first batch when the whole saved list was read and gave nothing", () => {
+    render(
+      <TopAuthorsPanel
+        summary={makeSummary({ indexed_count: 0, tail_complete: true, top_authors: [] })}
+        disabled={false}
+        togglingAuto={false}
+        onSelectAuthor={() => undefined}
+        onToggleAuto={() => undefined}
+      />
+    );
+    expect(screen.getByText("Instagram nie podał żadnych zapisanych postów na tym koncie.")).toBeInTheDocument();
+    expect(screen.queryByText("pełny indeks")).not.toBeInTheDocument();
+  });
+
   it("renders coverage, daily quota, clickable author chips, auto-index toggle, and no manual fetch button", async () => {
     const user = userEvent.setup();
     const onSelectAuthor = vi.fn();

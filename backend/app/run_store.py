@@ -11,10 +11,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from pydantic import TypeAdapter
+
 from backend.app.models import (
     AbortCode,
     CountBreakdown,
     ItemStatus,
+    MediaFile,
     MediaKind,
     RunPhase,
     RunReport,
@@ -32,6 +35,14 @@ from backend.app.models import (
 from backend.app.rate_limiter import WINDOW_SECONDS
 
 _UNSET = object()
+_MEDIA_FILES = TypeAdapter(list[MediaFile])
+_SELECT_RUNS = """
+SELECT runs.*, (
+    SELECT viewer_username FROM saved_index_state AS account
+    WHERE account.viewer_user_id = runs.viewer_user_id
+) AS viewer_username
+FROM runs
+"""
 
 _GREEN_STATUSES = frozenset({ItemStatus.UNSAVED_VERIFIED, ItemStatus.UNSAVED_UNVERIFIED})
 _RED_STATUSES = frozenset(
@@ -39,6 +50,15 @@ _RED_STATUSES = frozenset(
         ItemStatus.STILL_SAVED,
         ItemStatus.UNSAVE_FAILED,
         ItemStatus.DETECTED_NOT_ATTEMPTED,
+    }
+)
+# After these the account may be under review by Instagram, so the run accepts no more unsaving.
+_SAFETY_STOP_CODES = frozenset(
+    {
+        AbortCode.CHECKPOINT_REQUIRED,
+        AbortCode.CHALLENGE_REQUIRED,
+        AbortCode.SENTRY_BLOCK,
+        AbortCode.FEEDBACK_REQUIRED,
     }
 )
 
@@ -61,6 +81,7 @@ class RunCheckpoint:
     verify_after: bool
     safety_preset: SafetyPresetName
     viewer_user_id: str | None = None
+    review: bool = False
 
 
 @dataclass
@@ -132,7 +153,8 @@ class RunStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     finished_at TEXT,
-                    viewer_user_id TEXT
+                    viewer_user_id TEXT,
+                    review INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS seen_media (
@@ -153,6 +175,9 @@ class RunStore:
                     current_saved INTEGER NOT NULL,
                     status TEXT NOT NULL,
                     error_reason TEXT,
+                    thumbnail_url TEXT,
+                    selected INTEGER NOT NULL DEFAULT 0,
+                    media_json TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY (run_id, media_pk),
                     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
                 );
@@ -179,6 +204,7 @@ class RunStore:
                     author_username TEXT NOT NULL,
                     author_user_id TEXT,
                     discovered_at TEXT NOT NULL,
+                    from_scan INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (viewer_user_id, media_pk)
                 );
 
@@ -201,21 +227,28 @@ class RunStore:
                     requested_at REAL NOT NULL,
                     is_write INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    name TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
-            state_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(saved_index_state)").fetchall()
-            }
-            if "head_gap_cursor" not in state_cols:
-                conn.execute(
-                    "ALTER TABLE saved_index_state ADD COLUMN head_gap_cursor TEXT"
-                )
-            run_cols = {
-                row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()
-            }
-            if "viewer_user_id" not in run_cols:
-                conn.execute("ALTER TABLE runs ADD COLUMN viewer_user_id TEXT")
+            # Columns that databases of older versions do not have yet.
+            for table, column, sql_type in (
+                ("saved_index_state", "head_gap_cursor", "TEXT"),
+                ("runs", "viewer_user_id", "TEXT"),
+                ("runs", "review", "INTEGER NOT NULL DEFAULT 0"),
+                ("saved_items", "thumbnail_url", "TEXT"),
+                ("saved_items", "selected", "INTEGER NOT NULL DEFAULT 0"),
+                ("saved_items", "media_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("saved_index_items", "from_scan", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                columns = {
+                    row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
 
     def create_run(
         self,
@@ -223,6 +256,8 @@ class RunStore:
         safety_preset: SafetyPresetName,
         verify_after: bool,
         viewer_user_id: str | None = None,
+        *,
+        review: bool = False,
     ) -> str:
         run_id = uuid.uuid4().hex
         now = utc_now_iso()
@@ -240,8 +275,9 @@ class RunStore:
                     verification_json,
                     created_at,
                     updated_at,
-                    viewer_user_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    viewer_user_id,
+                    review
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -254,6 +290,7 @@ class RunStore:
                     now,
                     now,
                     viewer_user_id or None,
+                    1 if review else 0,
                 ),
             )
         return run_id
@@ -362,8 +399,10 @@ class RunStore:
                     initial_saved,
                     current_saved,
                     status,
-                    error_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_reason,
+                    thumbnail_url,
+                    media_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, media_pk) DO UPDATE SET
                     code = excluded.code,
                     kind = excluded.kind,
@@ -371,7 +410,9 @@ class RunStore:
                     initial_saved = excluded.initial_saved,
                     current_saved = excluded.current_saved,
                     status = excluded.status,
-                    error_reason = excluded.error_reason
+                    error_reason = excluded.error_reason,
+                    thumbnail_url = excluded.thumbnail_url,
+                    media_json = excluded.media_json
                 """,
                 (
                     run_id,
@@ -383,8 +424,28 @@ class RunStore:
                     1 if item.current_saved else 0,
                     item.status.value,
                     item.error_reason,
+                    item.thumbnail_url,
+                    _MEDIA_FILES.dump_json(item.media).decode(),
                 ),
             )
+
+    def select_items(self, run_id: str, media_pks: Sequence[str]) -> int:
+        """Replace the selection of a review run. Return how many items it now has to unsave."""
+        wanted = set(media_pks)
+        green_values = tuple(s.value for s in _GREEN_STATUSES)
+        with self._connect() as conn:
+            open_pks = [
+                row["media_pk"]
+                for row in conn.execute(
+                    "SELECT media_pk FROM saved_items WHERE run_id = ? AND status NOT IN (?, ?)",
+                    (run_id, *green_values),
+                ).fetchall()
+            ]
+            conn.executemany(
+                "UPDATE saved_items SET selected = ? WHERE run_id = ? AND media_pk = ?",
+                [(1 if pk in wanted else 0, run_id, pk) for pk in open_pks],
+            )
+        return sum(pk in wanted for pk in open_pks)
 
     def update_verification(self, run_id: str, verification: VerificationReport) -> None:
         with self._connect() as conn:
@@ -439,7 +500,7 @@ class RunStore:
         with self._connect() as conn:
             stale_rows = conn.execute(
                 """
-                SELECT run_id, phase, posts_done, reels_done, resumable, verification_json
+                SELECT run_id, phase, posts_done, reels_done, resumable, verification_json, review
                 FROM runs
                 WHERE status = ?
                 """,
@@ -449,7 +510,9 @@ class RunStore:
                 rid = row["run_id"]
                 posts_done = bool(row["posts_done"])
                 reels_done = bool(row["reels_done"])
-                if posts_done and reels_done:
+                # A review run unsaves after the scan, so a finished scan does not end it.
+                unsaves_later = bool(row["review"]) and row["phase"] != RunPhase.VERIFYING.value
+                if posts_done and reels_done and not unsaves_later:
                     recovered_resumable = False
                 elif row["phase"] == RunPhase.VERIFYING.value:
                     recovered_resumable = bool(row["resumable"])
@@ -534,11 +597,14 @@ class RunStore:
             verify_after=bool(row["verify_after"]),
             safety_preset=SafetyPresetName(row["safety_preset"]),
             viewer_user_id=row["viewer_user_id"],
+            review=bool(row["review"]),
         )
 
     def _build_report(
         self, run_row: sqlite3.Row, item_rows: list[sqlite3.Row]
     ) -> RunReport:
+        review = bool(run_row["review"])
+        not_selected = {r["media_pk"] for r in item_rows if review and not r["selected"]}
         saved_items = [
             SavedItemRecord(
                 media_pk=r["media_pk"],
@@ -549,35 +615,51 @@ class RunStore:
                 current_saved=bool(r["current_saved"]),
                 status=ItemStatus(r["status"]),
                 error_reason=r["error_reason"],
+                thumbnail_url=r["thumbnail_url"],
+                media=_MEDIA_FILES.validate_json(r["media_json"]),
             )
             for r in item_rows
         ]
 
         unsaved_items = [item for item in saved_items if item.status in _GREEN_STATUSES]
-        remaining_items = [item for item in saved_items if item.status in _RED_STATUSES]
+        still_saved = [item for item in saved_items if item.status in _RED_STATUSES]
+        remaining_items = [i for i in still_saved if i.media_pk not in not_selected]
+        kept_items = [i for i in still_saved if i.media_pk in not_selected]
 
         initial_saved = _count_breakdown([item for item in saved_items if item.initial_saved])
         verification = VerificationReport.model_validate_json(run_row["verification_json"])
 
         current_saved = _count_breakdown([item for item in saved_items if item.current_saved])
 
-        abort_code_raw = run_row["abort_code"]
+        abort_code = AbortCode(run_row["abort_code"]) if run_row["abort_code"] else None
+        can_select = (
+            review
+            and bool(still_saved)
+            and bool(run_row["posts_done"] and run_row["reels_done"])
+            and run_row["status"] != RunStatus.RUNNING.value
+            and abort_code not in _SAFETY_STOP_CODES
+        )
         return RunReport(
             run_id=run_row["run_id"],
             target_username=run_row["target_username"],
             target_user_id=run_row["target_user_id"],
+            viewer_user_id=run_row["viewer_user_id"],
+            viewer_username=run_row["viewer_username"],
             status=RunStatus(run_row["status"]),
             phase=RunPhase(run_row["phase"]),
             safety_preset=SafetyPresetName(run_row["safety_preset"]),
             verify_after=bool(run_row["verify_after"]),
+            review=review,
+            can_select=can_select,
             scanned_posts=int(run_row["scanned_posts"]),
             scanned_reels=int(run_row["scanned_reels"]),
             initial_saved=initial_saved,
             current_saved=current_saved,
             unsaved_items=unsaved_items,
             remaining_items=remaining_items,
+            kept_items=kept_items,
             verification=verification,
-            abort_code=AbortCode(abort_code_raw) if abort_code_raw else None,
+            abort_code=abort_code,
             abort_reason=run_row["abort_reason"],
             resumable=bool(run_row["resumable"]),
             created_at=run_row["created_at"],
@@ -587,7 +669,7 @@ class RunStore:
 
     def get_report(self, run_id: str) -> RunReport | None:
         with self._connect() as conn:
-            run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            run_row = conn.execute(f"{_SELECT_RUNS} WHERE run_id = ?", (run_id,)).fetchone()
             if run_row is None:
                 return None
             item_rows = conn.execute(
@@ -596,10 +678,14 @@ class RunStore:
             ).fetchall()
         return self._build_report(run_row, item_rows)
 
+    def delete_run(self, run_id: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,)).rowcount > 0
+
     def list_reports(self, limit: int = 20) -> list[RunReport]:
         with self._connect() as conn:
             run_rows = conn.execute(
-                "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                f"{_SELECT_RUNS} ORDER BY created_at DESC, rowid DESC LIMIT ?",
                 (limit,),
             ).fetchall()
             if not run_rows:
@@ -752,6 +838,11 @@ class RunStore:
         viewer_user_id: str,
         candidate_pks: Sequence[str],
     ) -> set[str]:
+        """Return the posts already read from the saved list.
+
+        A post added by a profile scan does not count: the background sync stops at the first
+        known post, so it would miss newer saves further down the list.
+        """
         unique_pks = list(dict.fromkeys(str(pk) for pk in candidate_pks if pk))
         if not unique_pks:
             return set()
@@ -761,16 +852,26 @@ class RunStore:
                 f"""
                 SELECT media_pk
                 FROM saved_index_items
-                WHERE viewer_user_id = ? AND media_pk IN ({placeholders})
+                WHERE viewer_user_id = ? AND from_scan = 0 AND media_pk IN ({placeholders})
                 """,
                 [viewer_user_id, *unique_pks],
             ).fetchall()
         return {str(row["media_pk"]) for row in rows}
 
+    def has_items_from_saved_list(self, viewer_user_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM saved_index_items WHERE viewer_user_id = ? AND from_scan = 0 LIMIT 1",
+                (viewer_user_id,),
+            ).fetchone()
+        return row is not None
+
     def upsert_saved_index_items(
         self,
         viewer_user_id: str,
         items: Sequence[SavedIndexItem],
+        *,
+        from_scan: bool = False,
     ) -> int:
         if not items:
             return 0
@@ -780,15 +881,18 @@ class RunStore:
             for item in items:
                 cur = conn.execute(
                     """
-                    INSERT OR IGNORE INTO saved_index_items (
+                    INSERT INTO saved_index_items (
                         viewer_user_id,
                         media_pk,
                         code,
                         kind,
                         author_username,
                         author_user_id,
-                        discovered_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        discovered_at,
+                        from_scan
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(viewer_user_id, media_pk) DO UPDATE SET from_scan = 0
+                        WHERE from_scan = 1 AND excluded.from_scan = 0
                     """,
                     (
                         viewer_user_id,
@@ -798,6 +902,7 @@ class RunStore:
                         item.author_username,
                         item.author_user_id,
                         now,
+                        1 if from_scan else 0,
                     ),
                 )
                 if cur.rowcount > 0:
@@ -830,6 +935,20 @@ class RunStore:
                 (now, viewer_user_id),
             )
         return removed
+
+    def get_download_folder(self) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE name = 'download_folder'"
+            ).fetchone()
+        return row["value"] if row is not None else None
+
+    def set_download_folder(self, folder: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (name, value) VALUES ('download_folder', ?)",
+                (folder,),
+            )
 
     def record_scan_request(self, requested_at: float, is_write: bool) -> None:
         """Persist one request time (Unix seconds) and drop times outside the hourly window."""

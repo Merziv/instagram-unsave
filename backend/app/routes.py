@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -13,22 +13,33 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from backend.app.firefox_cookies import CookieExtractionError
+from backend.app.firefox_cookies import CookieExtractionError, open_in_firefox
 from backend.app.instagram_client import _SECURITY_ABORT_CODES
+from backend.app.media_download import (
+    DownloadError,
+    LinkExpiredError,
+    download_post,
+    find_download,
+)
 from backend.app.models import (
     AbortCode,
     AppInfo,
     FirefoxProfileInfo,
+    OpenPostRequest,
+    PostDownload,
     RunCreateRequest,
+    RunEstimate,
     RunReport,
     SavedIndexSettingsRequest,
     SavedIndexSummary,
     SavedIndexTickRequest,
     SavedIndexTickResponse,
+    SavedItemRecord,
     SessionCookies,
     SessionSummary,
     SessionVerifyRequest,
     ShutdownRequest,
+    UnsaveSelectedRequest,
     UpdateApplyResult,
     UpdateCheckResult,
     UpdateStatus,
@@ -37,6 +48,7 @@ from backend.app.rate_limiter import InstagramSafetyAbort
 from backend.app.run_store import RunStore
 from backend.app.runtime_paths import (
     get_current_executable_path,
+    get_downloads_dir,
     get_github_repo,
     get_updates_dir,
     is_frozen,
@@ -45,6 +57,7 @@ from backend.app.saved_index_service import SavedIndexService
 from backend.app.self_update import stage_windows_self_update
 from backend.app.unsave_service import (
     ActiveRunConflictError,
+    HourlyLimitError,
     RunAccountMismatchError,
     RunNotResumableError,
     UnsaveService,
@@ -460,11 +473,24 @@ async def verify_session(
     )
 
 
+@router.post("/open-post")
+def open_post(req: OpenPostRequest) -> dict[str, bool]:
+    try:
+        open_in_firefox(req.url, req.profile)
+    except CookieExtractionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503, detail=f"Nie udało się otworzyć posta w Firefoksie: {exc}."
+        ) from exc
+    return {"ok": True}
+
+
 @router.get("/saved-index", response_model=SavedIndexSummary)
 async def get_saved_index(
     request: Request,
     viewer_user_id: str | None = Query(default=None),
-    limit: int = Query(default=15, ge=1, le=50),
+    limit: int = Query(default=15, ge=1, le=10_000),
 ) -> SavedIndexSummary:
     saved_index_service: SavedIndexService = request.app.state.saved_index_service
     return saved_index_service.get_summary(viewer_user_id=viewer_user_id, top_limit=limit)
@@ -545,6 +571,7 @@ async def create_run(request: Request, req: RunCreateRequest) -> RunReport:
             session,
             req.safety_preset,
             verify_after=req.verify_after,
+            review=req.review,
         )
     except ActiveRunConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -610,11 +637,115 @@ async def stop_run(request: Request, run_id: str) -> dict[str, bool]:
     return {"stopped": service.request_stop(run_id)}
 
 
+@router.post("/runs/{run_id}/delete")
+async def delete_run(request: Request, run_id: str) -> dict[str, bool]:
+    if request.app.state.service.active_run_id == run_id:
+        raise HTTPException(
+            status_code=409, detail="Ta operacja jest w toku. Zatrzymaj ją przed usunięciem."
+        )
+    if not request.app.state.store.delete_run(run_id):
+        raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.")
+    return {"deleted": True}
+
+
+def _download_folder(request: Request) -> Path:
+    chosen = request.app.state.store.get_download_folder()
+    return Path(chosen) if chosen else get_downloads_dir()
+
+
+def _account_folder(request: Request, report: RunReport) -> Path:
+    # The "@" also keeps names like "con", which Windows reserves, usable as a folder.
+    return _download_folder(request) / f"@{report.target_username}"
+
+
+def _find_item(report: RunReport | None, media_pk: str) -> SavedItemRecord:
+    items = [*report.unsaved_items, *report.remaining_items, *report.kept_items] if report else []
+    item = next((i for i in items if i.media_pk == media_pk), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Nie znaleziono tego posta w historii.")
+    return item
+
+
+@router.get("/download-folder")
+async def get_download_folder(request: Request) -> dict[str, str]:
+    return {"folder": str(_download_folder(request))}
+
+
+# Not async: the picker waits for the user in a worker thread.
+@router.post("/download-folder/choose")
+def choose_download_folder(request: Request) -> dict[str, str]:
+    try:
+        chosen = request.app.state.folder_chooser(_download_folder(request))
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503, detail=f"Nie udało się otworzyć okna wyboru folderu: {exc}"
+        ) from exc
+    if chosen is not None:
+        request.app.state.store.set_download_folder(str(chosen))
+    return {"folder": str(_download_folder(request))}
+
+
+@router.post("/runs/{run_id}/download/{media_pk}", response_model=PostDownload)
+async def download_run_post(
+    request: Request,
+    run_id: str,
+    media_pk: str,
+    file: int | None = Query(default=None, ge=1),
+) -> PostDownload:
+    report = request.app.state.store.get_report(run_id)
+    item = _find_item(report, media_pk)
+    try:
+        # The large view can ask for a file that the running download of its post is writing.
+        async with request.app.state.download_lock:
+            return await download_post(item, _account_folder(request, report), file)
+    except LinkExpiredError as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except DownloadError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=507, detail=f"Nie udało się zapisać pliku: {exc}"
+        ) from exc
+
+
+# Not async: starting the other program can take a moment.
+@router.post("/runs/{run_id}/open-download")
+def open_download(
+    request: Request,
+    run_id: str,
+    media_pk: str | None = None,
+    file: int = Query(default=1, ge=1),
+) -> dict[str, bool]:
+    """Open one downloaded file, or the folder of the account when no post is given."""
+    report = request.app.state.store.get_report(run_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.")
+    folder = _account_folder(request, report)
+    try:
+        if media_pk is not None:
+            target = find_download(_find_item(report, media_pk), folder, file)
+        else:
+            target = folder if folder.is_dir() else None
+    except DownloadError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if target is None:
+        raise HTTPException(
+            status_code=404, detail="Nie ma tego już na dysku. Pobierz jeszcze raz."
+        )
+    try:
+        request.app.state.path_opener(target)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503, detail=f"Windows nie otworzył „{target.name}”: {exc}"
+        ) from exc
+    return {"ok": True}
+
+
 async def _start_existing_run_action(
     request: Request,
     run_id: str,
     req: SessionVerifyRequest | None,
-    action: Callable[[UnsaveService, str, SessionCookies], str],
+    action: Callable[[UnsaveService, str, SessionCookies], str | Awaitable[None]],
 ) -> RunReport:
     payload = req or SessionVerifyRequest()
     store: RunStore = request.app.state.store
@@ -640,11 +771,17 @@ async def _start_existing_run_action(
     _ensure_no_active_update(request)
 
     try:
-        action(service, run_id, session)
+        started = action(service, run_id, session)
+        if not isinstance(started, str):
+            await started
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.") from exc
     except (ActiveRunConflictError, RunAccountMismatchError, RunNotResumableError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HourlyLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except InstagramSafetyAbort as exc:
+        raise HTTPException(status_code=502, detail=exc.reason) from exc
 
     report = store.get_report(run_id)
     if report is None:
@@ -664,6 +801,45 @@ async def resume_run(
         req,
         lambda svc, rid, sess: svc.resume_run(rid, sess),
     )
+
+
+@router.post("/runs/{run_id}/unsave", response_model=RunReport)
+async def unsave_selected(request: Request, run_id: str, req: UnsaveSelectedRequest) -> RunReport:
+    return await _start_existing_run_action(
+        request,
+        run_id,
+        SessionVerifyRequest(profile=req.profile, container=req.container),
+        lambda svc, rid, sess: svc.start_unsave_selected(rid, req.media_pks, sess),
+    )
+
+
+@router.post("/runs/{run_id}/refresh-links/{media_pk}", response_model=RunReport)
+async def refresh_links(
+    request: Request,
+    run_id: str,
+    media_pk: str,
+    req: SessionVerifyRequest | None = Body(default=None),
+) -> RunReport:
+    return await _start_existing_run_action(
+        request,
+        run_id,
+        req,
+        lambda svc, rid, sess: svc.refresh_links(rid, media_pk, sess),
+    )
+
+
+@router.get("/runs/{run_id}/estimate", response_model=RunEstimate)
+async def estimate_unsave(
+    request: Request,
+    run_id: str,
+    count: int = Query(ge=1, le=10_000),
+) -> RunEstimate:
+    service: UnsaveService = request.app.state.service
+    try:
+        seconds = await service.estimate_unsave_seconds(run_id, count)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Nie znaleziono operacji '{run_id}'.") from exc
+    return RunEstimate(seconds=round(seconds))
 
 
 @router.post("/runs/{run_id}/verify", response_model=RunReport)

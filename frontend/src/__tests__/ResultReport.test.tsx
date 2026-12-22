@@ -18,6 +18,8 @@ function makeBaseReport(overrides: Partial<RunReport> = {}): RunReport {
     phase: "completed",
     safety_preset: "conservative",
     verify_after: true,
+    review: false,
+    can_select: false,
     scanned_posts: 120,
     scanned_reels: 15,
     initial_saved: { total: 3, posts: 2, reels: 1 },
@@ -55,6 +57,7 @@ function makeBaseReport(overrides: Partial<RunReport> = {}): RunReport {
       },
     ],
     remaining_items: [],
+    kept_items: [],
     verification: {
       status: "completed",
       verified_saved: { total: 0, posts: 0, reels: 0 },
@@ -309,5 +312,40 @@ describe("ResultReport", () => {
 
     expect(screen.getByText("Wykryto rozbieżności (1)")).toBeInTheDocument();
     expect(screen.getByTestId("red-group")).toBeInTheDocument();
+  });
+
+  it("lists items the user left saved apart from the problems", async () => {
+    const kept = { ...makeBaseReport().unsaved_items[0], status: "detected_not_attempted" as const };
+    render(<ResultReport report={makeBaseReport({ review: true, kept_items: [kept] })} />);
+    const link = within(screen.getByTestId("kept-group")).getByText(kept.url);
+    expect(link).not.toBeVisible();
+    await userEvent.click(screen.getByText("Linki do zostawionych w zapisanych (1)"));
+    expect(link).toBeVisible();
+    expect(screen.queryByTestId("red-group")).not.toBeInTheDocument();
+  });
+
+  it("shows a scan that waits for a choice as waiting, not as finished", async () => {
+    const onSelect = vi.fn();
+    const kept = { ...makeBaseReport().unsaved_items[0], status: "detected_not_attempted" as const };
+    render(
+      <ResultReport
+        report={makeBaseReport({
+          phase: "review",
+          review: true,
+          can_select: true,
+          unsaved_items: [],
+          kept_items: [kept],
+          verification: { status: "pending", verified_saved: null, discrepancy_urls: [] },
+        })}
+        onSelect={onSelect}
+        onVerify={() => undefined}
+      />
+    );
+    expect(screen.getByText("Do wyboru")).toBeInTheDocument();
+    expect(screen.queryByText("Sukces")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Brak zapisanych/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Zweryfikuj/ })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Otwórz galerię (1)" }));
+    expect(onSelect).toHaveBeenCalledOnce();
   });
 });

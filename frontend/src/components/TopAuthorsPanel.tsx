@@ -44,6 +44,8 @@ export function TopAuthorsPanel({
       "Wstrzymano na 24 h ze względów bezpieczeństwa konta."
     : summary.last_error;
 
+  const readButEmpty = summary.tail_complete && summary.indexed_count === 0;
+
   return (
     <section
       className="card top-authors-card"
@@ -62,7 +64,7 @@ export function TopAuthorsPanel({
               dociąganie w tle...
             </span>
           )}
-          {summary.tail_complete && !summary.running && (
+          {summary.tail_complete && !readButEmpty && !summary.running && (
             <span className="top-authors-complete">pełny indeks</span>
           )}
         </div>
@@ -118,9 +120,11 @@ export function TopAuthorsPanel({
         <p className="top-authors-empty">
           {summary.running
             ? "Trwa indeksowanie najnowszych zapisanych postów w tle..."
-            : summary.auto_enabled
-              ? "Indeks zbierze pierwszą bezpieczną paczkę automatycznie po weryfikacji sesji."
-              : "Lokalny indeks jest pusty (auto-indeks wyłączony)."}
+            : readButEmpty
+              ? "Instagram nie podał żadnych zapisanych postów na tym koncie."
+              : summary.auto_enabled
+                ? "Indeks zbierze pierwszą bezpieczną paczkę automatycznie po weryfikacji sesji."
+                : "Lokalny indeks jest pusty (auto-indeks wyłączony)."}
         </p>
       )}
     </section>

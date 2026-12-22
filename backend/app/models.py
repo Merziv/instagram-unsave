@@ -41,6 +41,8 @@ class RunPhase(str, Enum):
     INITIALIZING = "initializing"
     SCANNING_POSTS = "scanning_posts"
     SCANNING_REELS = "scanning_reels"
+    REVIEW = "review"
+    UNSAVING = "unsaving"
     COOLDOWN = "cooldown"
     VERIFYING = "verifying"
     COMPLETED = "completed"
@@ -124,6 +126,11 @@ class SessionVerifyRequest(BaseModel):
     container: str | None = None
 
 
+class OpenPostRequest(BaseModel):
+    url: str = Field(pattern=r"^https://www\.instagram\.com/(p|reel)/[A-Za-z0-9_-]+/$")
+    profile: str | None = None
+
+
 class SessionSummary(BaseModel):
     valid: bool
     user_id: str | None = None
@@ -134,12 +141,23 @@ class SessionSummary(BaseModel):
     error: str | None = None
 
 
+class MediaFile(BaseModel):
+    """One photo or video of a post. A video keeps its cover in *image*."""
+
+    image: str | None = None
+    video: str | None = None
+    is_video: bool = False
+
+
 class MediaItem(BaseModel):
     media_pk: str
     code: str
     kind: MediaKind
     url: str
     has_viewer_saved: bool | None
+    thumbnail_url: str | None = None
+    media: list[MediaFile] = Field(default_factory=list)
+    author_username: str | None = None
 
 
 class SavedItemRecord(BaseModel):
@@ -151,6 +169,8 @@ class SavedItemRecord(BaseModel):
     current_saved: bool = False
     status: ItemStatus
     error_reason: str | None = None
+    thumbnail_url: str | None = None
+    media: list[MediaFile] = Field(default_factory=list)
 
 
 class CountBreakdown(BaseModel):
@@ -175,22 +195,47 @@ class RunCreateRequest(BaseModel):
     container: str | None = None
     safety_preset: SafetyPresetName = SafetyPresetName.CONSERVATIVE
     verify_after: bool = True
+    review: bool = False
+
+
+class UnsaveSelectedRequest(BaseModel):
+    media_pks: list[str] = Field(min_length=1)
+    profile: str | None = None
+    container: str | None = None
+
+
+class RunEstimate(BaseModel):
+    seconds: int
+
+
+class PostDownload(BaseModel):
+    folder: str
+    saved: int = 0
+    skipped: int = 0
+    complete: bool = True
 
 
 class RunReport(BaseModel):
     run_id: str
     target_username: str
     target_user_id: str | None = None
+    # The account whose session ran it. None in runs saved before this was recorded.
+    viewer_user_id: str | None = None
+    viewer_username: str | None = None
     status: RunStatus
     phase: RunPhase
     safety_preset: SafetyPresetName
     verify_after: bool = True
+    review: bool = False
+    can_select: bool = False
     scanned_posts: int = 0
     scanned_reels: int = 0
     initial_saved: CountBreakdown = Field(default_factory=CountBreakdown)
     current_saved: CountBreakdown = Field(default_factory=CountBreakdown)
     unsaved_items: list[SavedItemRecord] = Field(default_factory=list)
     remaining_items: list[SavedItemRecord] = Field(default_factory=list)
+    # Items of a review run that the user has not picked. They stay saved.
+    kept_items: list[SavedItemRecord] = Field(default_factory=list)
     verification: VerificationReport = Field(default_factory=VerificationReport)
     abort_code: AbortCode | None = None
     abort_reason: str | None = None

@@ -182,8 +182,8 @@ def test_app_mode_browser_close_shuts_down_server_and_cleans_temp_profile(
         "--no-default-browser-check",
         "--disable-extensions",
         "--disable-features=msEdgeSidebarV2",
-        "--window-size=980,680",
-        "--window-position=470,180",
+        "--window-size=1400,920",
+        "--window-position=260,60",
     ]
     assert not profile_dir.exists()
     _assert_server_unreachable(url)
@@ -212,8 +212,19 @@ def test_compute_centered_window_position_handles_offsets_small_screens_and_none
     assert desktop_launcher.compute_centered_window_position(980, 680, (0, 0, 0, 1000)) is None
 
 
-def test_launch_omits_window_position_when_work_area_unavailable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("work_area", "expected"),
+    [
+        (None, ["--window-size=1400,920"]),
+        ((0, 0, 1600, 728), ["--window-size=1400,728", "--window-position=100,0"]),
+        ((60, 0, 1100, 1000), ["--window-size=1100,920", "--window-position=60,40"]),
+    ],
+)
+def test_window_fits_small_screens_and_an_unknown_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    work_area: tuple[int, int, int, int] | None,
+    expected: list[str],
 ) -> None:
     import desktop_launcher
 
@@ -237,15 +248,14 @@ def test_launch_omits_window_position_when_work_area_unavailable(
     exit_code = desktop_launcher.launch_desktop_app(
         browser_finder=lambda: fake_browser,
         process_spawner=_spawner,
-        work_area_provider=lambda: None,
+        work_area_provider=lambda: work_area,
         early_exit_threshold_s=0.1,
         poll_interval_s=0.02,
     )
 
     assert exit_code == 0
     assert len(spawned_cmds) == 1
-    assert "--window-size=980,680" in spawned_cmds[0]
-    assert not any(arg.startswith("--window-position=") for arg in spawned_cmds[0])
+    assert [arg for arg in spawned_cmds[0] if arg.startswith("--window-")] == expected
 
 
 def test_early_browser_exit_falls_back_to_heartbeat_watchdog_instead_of_killing_server(

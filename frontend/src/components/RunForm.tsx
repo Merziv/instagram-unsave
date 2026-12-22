@@ -1,10 +1,11 @@
 import { useState, type FormEvent, type JSX, type RefObject } from "react";
-import type { SafetyPresetName } from "../types";
+import type { SafetyPresetName, SavedAuthorStat } from "../types";
 
 export interface RunFormSubmitValues {
   targetUsername: string;
   safetyPreset: SafetyPresetName;
   verifyAfter: boolean;
+  review: boolean;
 }
 
 export interface RunFormProps {
@@ -14,6 +15,8 @@ export interface RunFormProps {
   targetUsername: string;
   onTargetUsernameChange: (value: string) => void;
   targetInputRef: RefObject<HTMLInputElement | null>;
+  authorHints: SavedAuthorStat[];
+  onTargetFocus: () => void;
   onStart: (values: RunFormSubmitValues) => void;
 }
 
@@ -24,14 +27,15 @@ export function RunForm({
   targetUsername,
   onTargetUsernameChange,
   targetInputRef,
+  authorHints,
+  onTargetFocus,
   onStart,
 }: RunFormProps): JSX.Element {
   const [safetyPreset, setSafetyPreset] =
     useState<SafetyPresetName>("conservative");
   const [verifyAfter, setVerifyAfter] = useState(true);
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const start = (review: boolean) => {
     const trimmed = targetUsername.trim();
     if (!trimmed || disabled || sessionInvalid) {
       return;
@@ -40,7 +44,13 @@ export function RunForm({
       targetUsername: trimmed,
       safetyPreset,
       verifyAfter,
+      review,
     });
+  };
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    start(false);
   };
 
   const isSubmitDisabled = disabled || sessionInvalid || !targetUsername.trim();
@@ -66,10 +76,31 @@ export function RunForm({
                 disabled={disabled}
                 placeholder="nazwa lub link do profilu"
                 onChange={(e) => onTargetUsernameChange(e.target.value)}
+                onFocus={onTargetFocus}
+                list="author-hints"
                 autoComplete="off"
               />
+              <datalist id="author-hints">
+                {authorHints.map((author) => (
+                  <option
+                    key={author.username}
+                    value={author.username}
+                    label={`zapisane: ${author.total}`}
+                  />
+                ))}
+              </datalist>
             </div>
           </div>
+
+          <button
+            type="button"
+            className="btn target-submit-btn"
+            disabled={isSubmitDisabled}
+            title="Skan pokaże zdjęcia zapisanych postów. Usuniesz tylko te, które zaznaczysz."
+            onClick={() => start(true)}
+          >
+            Skanuj i wybierz
+          </button>
 
           <button
             type="submit"

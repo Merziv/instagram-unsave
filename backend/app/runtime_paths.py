@@ -64,6 +64,28 @@ def get_updates_dir() -> Path:
     return get_app_data_dir() / "updates"
 
 
+def get_downloads_dir() -> Path:
+    """Return the app's folder in the user's Downloads, honoring IG_UNSAVE_DOWNLOADS_DIR."""
+    override = os.environ.get("IG_UNSAVE_DOWNLOADS_DIR", "").strip()
+    if override:
+        return Path(override)
+    downloads = Path.home() / "Downloads"
+    if sys.platform == "win32":
+        import winreg
+
+        try:
+            # Windows lets the user move Downloads to another drive.
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                value = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")[0]
+            downloads = Path(os.path.expandvars(value))
+        except OSError:
+            pass
+    return downloads / "Instagram Unsave"
+
+
 def get_current_executable_path() -> Path | None:
     """Return the resolved path to the running frozen executable, or None in dev mode."""
     if not is_frozen():

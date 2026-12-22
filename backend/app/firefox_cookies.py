@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -330,4 +331,36 @@ def extract_instagram_cookies(
         profile_name=profile_name,
         container=normalized_container,
         profile_path=str(profile_dir),
+    )
+
+
+def _find_firefox() -> str | None:
+    if sys.platform == "win32":
+        import winreg
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                path = winreg.QueryValue(
+                    hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe"
+                )
+            except OSError:
+                continue
+            if Path(path).is_file():
+                return path
+    mac_path = "/Applications/Firefox.app/Contents/MacOS/firefox"
+    return shutil.which("firefox") or shutil.which(mac_path)
+
+
+def open_in_firefox(url: str, profile: str | None = None) -> None:
+    """Open a page as a new tab of the Firefox profile that holds the Instagram session."""
+    firefox = _find_firefox()
+    if firefox is None:
+        raise FileNotFoundError("nie znaleziono programu Firefox")
+    _name, profile_dir = _resolve_profile(profile, None)
+    # A Firefox that already runs with this profile takes over the tab.
+    subprocess.Popen(
+        [firefox, "-profile", str(profile_dir), "-new-tab", url],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )

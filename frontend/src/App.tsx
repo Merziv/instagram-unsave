@@ -1,19 +1,30 @@
-import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+  type MouseEvent,
+} from "react";
 import {
   applyUpdate,
   cancelSavedIndex,
   checkForUpdate,
+  deleteRun,
   getAppInfo,
   getRun,
   getSavedIndex,
   listProfiles,
   listRuns,
+  openPost,
   resumeRun,
   sendHeartbeat,
   startRun,
   stopRun,
   subscribeRunEvents,
   triggerSavedIndexTick,
+  refreshLinks,
+  unsaveSelected,
   updateSavedIndexSettings,
   verifyRun,
   verifySession,
@@ -21,6 +32,7 @@ import {
 import { LiveProgress } from "./components/LiveProgress";
 import { ResultReport } from "./components/ResultReport";
 import { RunForm, type RunFormSubmitValues } from "./components/RunForm";
+import { SelectionView } from "./components/SelectionView";
 import { SessionPanel } from "./components/SessionPanel";
 import { TopAuthorsPanel } from "./components/TopAuthorsPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
@@ -29,7 +41,7 @@ import type {
   FirefoxProfileInfo,
   RunEvent,
   RunReport,
-  RunStatus,
+  SavedAuthorStat,
   SavedIndexSummary,
   SessionSummary,
   UpdateCheckResult,
@@ -38,6 +50,7 @@ import type {
 const SAVED_INDEX_POLL_MS = 4000;
 const SAVED_INDEX_BG_MIN_MS = 150 * 60 * 1000;
 const SAVED_INDEX_BG_JITTER_MS = 60 * 60 * 1000;
+const ALL_AUTHORS_LIMIT = 10_000;
 
 function getErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim()) {
@@ -46,8 +59,11 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-function getHistoryBadge(status: RunStatus): { label: string; className: string } {
-  switch (status) {
+function getHistoryBadge(run: RunReport): { label: string; className: string } {
+  if (run.phase === "review") {
+    return { label: "Do wyboru", className: "badge badge-partial" };
+  }
+  switch (run.status) {
     case "success":
       return { label: "Sukces", className: "badge badge-success" };
     case "partial_success":
@@ -85,6 +101,12 @@ export default function App(): JSX.Element {
   const [actionError, setActionError] = useState<string | null>(null);
   const [runs, setRuns] = useState<RunReport[]>([]);
   const [selectedReport, setSelectedReport] = useState<RunReport | null>(null);
+  const [runToDelete, setRunToDelete] = useState<RunReport | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [startingUnsave, setStartingUnsave] = useState(false);
+  // Picked items by run, so the choice survives leaving the picker.
+  const [picks, setPicks] = useState<Record<string, string[]>>({});
+  const [authorHints, setAuthorHints] = useState<SavedAuthorStat[]>([]);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
@@ -128,6 +150,7 @@ export default function App(): JSX.Element {
         setLiveEvent(null);
         setStopping(false);
         setSelectedReport(finalReport);
+        setPickerOpen(finalReport.phase === "review");
         setRuns((prev) => upsertRun(prev, finalReport));
         const currentViewerId = sessionUserIdRef.current;
         if (currentViewerId) {
@@ -494,6 +517,7 @@ export default function App(): JSX.Element {
     setSelectedContainer("");
     setSession(null);
     setSavedIndex(null);
+    setAuthorHints([]);
     void Promise.resolve(cancelSavedIndex()).catch(() => {
       // Ignore transient cancel failure on profile switch.
     });
@@ -505,6 +529,7 @@ export default function App(): JSX.Element {
     setSelectedContainer(containerName);
     setSession(null);
     setSavedIndex(null);
+    setAuthorHints([]);
     void Promise.resolve(cancelSavedIndex()).catch(() => {
       // Ignore transient cancel failure on container switch.
     });
@@ -514,6 +539,22 @@ export default function App(): JSX.Element {
     setTargetUsername(username.replace(/^@+/, ""));
     setSubmitError(null);
     targetInputRef.current?.focus();
+  };
+
+  const handleTargetFocus = () => {
+    const viewerId = session?.valid ? (session.user_id ?? null) : null;
+    if (!viewerId) {
+      return;
+    }
+    void Promise.resolve(getSavedIndex(viewerId, ALL_AUTHORS_LIMIT))
+      .then((summary) => {
+        if (mountedRef.current && sessionUserIdRef.current === viewerId) {
+          setAuthorHints(summary.top_authors);
+        }
+      })
+      .catch(() => {
+        // The field works without hints.
+      });
   };
 
   const handleToggleAutoIndex = async (enabled: boolean) => {
@@ -551,6 +592,7 @@ export default function App(): JSX.Element {
         container: selectedContainer || null,
         safety_preset: values.safetyPreset,
         verify_after: values.verifyAfter,
+        review: values.review,
       });
       setRuns((prev) => upsertRun(prev, created));
       if (created.status === "running") {
@@ -603,6 +645,62 @@ export default function App(): JSX.Element {
         getErrorMessage(error, "Nie udało się wznowić operacji.")
       );
     }
+  };
+
+  const handleDeleteRun = async (runId: string) => {
+    setRunToDelete(null);
+    setActionError(null);
+    try {
+      await deleteRun(runId);
+    } catch (error) {
+      setActionError(getErrorMessage(error, "Nie udało się usunąć operacji z historii."));
+      return;
+    }
+    const rest = runs.filter((run) => run.run_id !== runId);
+    setRuns(rest);
+    setPicks(({ [runId]: _deleted, ...others }) => others);
+    if (selectedReport?.run_id === runId) {
+      setSelectedReport(rest[0] ?? null);
+    }
+  };
+
+  const handleUnsaveSelected = async (mediaPks: string[]) => {
+    if (!selectedReport || activeRun || startingUnsave) {
+      return;
+    }
+    const runId = selectedReport.run_id;
+    setActionError(null);
+    setStartingUnsave(true);
+    try {
+      const started = await unsaveSelected(
+        runId,
+        mediaPks,
+        selectedProfile || null,
+        selectedContainer || null
+      );
+      setPicks(({ [runId]: _started, ...rest }) => rest);
+      setPickerOpen(false);
+      setRuns((prev) => upsertRun(prev, started));
+      attachToRun(started);
+    } catch (error) {
+      setActionError(
+        getErrorMessage(error, "Nie udało się rozpocząć usuwania zaznaczonych.")
+      );
+    } finally {
+      setStartingUnsave(false);
+    }
+  };
+
+  const handleRefreshLinks = async (runId: string, mediaPk: string) => {
+    const fresh = await refreshLinks(
+      runId,
+      mediaPk,
+      selectedProfile || null,
+      selectedContainer || null
+    );
+    const replace = (run: RunReport) => (run.run_id === runId ? fresh : run);
+    setRuns((prev) => prev.map(replace));
+    setSelectedReport((prev) => prev && replace(prev));
   };
 
   const handleVerifyReport = async () => {
@@ -689,10 +787,32 @@ export default function App(): JSX.Element {
     setUpdateMessage(null);
   };
 
+  // The app window is a browser without the user's sign-in, so posts open in Firefox.
+  const handlePostLink = (event: MouseEvent<HTMLElement>) => {
+    const url = (event.target as Element).closest("a")?.href ?? "";
+    const isRightClick = event.button === 2;
+    if (isRightClick || !url.startsWith("https://www.instagram.com/")) {
+      return;
+    }
+    event.preventDefault();
+    setActionError(null);
+    openPost(url, selectedProfile || null).catch((error: unknown) => {
+      setActionError(getErrorMessage(error, "Nie udało się otworzyć posta w Firefoksie."));
+    });
+  };
+
   const isBusy = activeRun !== null;
+  const showPicker = pickerOpen && selectedReport !== null && selectedReport.can_select;
   const isUpdatingOrRestarting = updatingApp || updateRestarting;
   const controlsLocked = isBusy || isUpdatingOrRestarting;
   const sessionInvalid = session !== null && !session.valid;
+  const scanOwnerId = selectedReport?.viewer_user_id;
+  const accountNote =
+    session?.valid && session.user_id && scanOwnerId && scanOwnerId !== session.user_id
+      ? `Skan z konta ${
+          selectedReport.viewer_username ? `@${selectedReport.viewer_username}` : scanOwnerId
+        }. Aby usuwać, weryfikować lub odświeżać linki, przełącz się na nie i kliknij „Sprawdź sesję”.`
+      : null;
   const isUpdateDismissed =
     updateCheck?.status === "update_available" &&
     updateCheck.latest_version !== null &&
@@ -712,7 +832,7 @@ export default function App(): JSX.Element {
       : null;
 
   return (
-    <div className="desktop-app">
+    <div className="desktop-app" onClick={handlePostLink} onAuxClick={handlePostLink}>
       <header className="app-topbar">
         <div className="topbar-left">
           <h1 className="sr-only">Instagram Unsave</h1>
@@ -779,7 +899,31 @@ export default function App(): JSX.Element {
         </div>
       </header>
 
-      <main className="desktop-main">
+      {showPicker && (
+        <SelectionView
+          key={selectedReport.run_id}
+          report={selectedReport}
+          selected={
+            picks[selectedReport.run_id] ??
+            selectedReport.remaining_items.map((item) => item.media_pk)
+          }
+          busy={controlsLocked || startingUnsave}
+          error={actionError}
+          accountNote={accountNote}
+          onSelectedChange={(mediaPks) =>
+            setPicks((prev) => ({ ...prev, [selectedReport.run_id]: mediaPks }))
+          }
+          onBack={() => {
+            setPickerOpen(false);
+            setActionError(null);
+          }}
+          onUnsave={(mediaPks) => void handleUnsaveSelected(mediaPks)}
+          onRefreshLinks={(mediaPk) => handleRefreshLinks(selectedReport.run_id, mediaPk)}
+        />
+      )}
+
+      {/* The form loses its tempo and verification settings when it is unmounted. */}
+      <main className="desktop-main" hidden={showPicker}>
         <div className="desktop-container">
           <UpdateBanner
             appInfo={appInfo}
@@ -818,6 +962,8 @@ export default function App(): JSX.Element {
               targetUsername={targetUsername}
               onTargetUsernameChange={setTargetUsername}
               targetInputRef={targetInputRef}
+              authorHints={authorHints}
+              onTargetFocus={handleTargetFocus}
               onStart={(values) => void handleStartRun(values)}
             />
           </div>
@@ -870,10 +1016,10 @@ export default function App(): JSX.Element {
               </div>
               <ul className="history-chips">
                 {runs.map((run) => {
-                  const badge = getHistoryBadge(run.status);
+                  const badge = getHistoryBadge(run);
                   const isSelected = selectedReport?.run_id === run.run_id;
                   return (
-                    <li key={run.run_id}>
+                    <li key={run.run_id} className="history-item">
                       <button
                         type="button"
                         className={`history-chip${
@@ -889,10 +1035,50 @@ export default function App(): JSX.Element {
                         </span>
                         <span className={badge.className}>{badge.label}</span>
                       </button>
+                      {run.run_id !== activeRun?.run_id && (
+                        <button
+                          type="button"
+                          className="history-delete"
+                          title="Usuń z historii"
+                          aria-label={`Usuń z historii: ${run.target_username}`}
+                          onClick={() => setRunToDelete(run)}
+                        >
+                          ×
+                        </button>
+                      )}
                     </li>
                   );
                 })}
               </ul>
+              {runToDelete && (
+                <div className="history-confirm">
+                  <span>
+                    Usunąć z historii <strong>@{runToDelete.target_username}</strong>
+                    {runToDelete.created_at &&
+                      ` z ${new Date(runToDelete.created_at).toLocaleString("pl-PL", {
+                        dateStyle: "short",
+                        timeStyle: "short",
+                      })}`}
+                    ? Zniknie lista znalezionych postów i galeria. Indeks autorów i zapisane na
+                    Instagramie zostają.
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    autoFocus
+                    onClick={() => setRunToDelete(null)}
+                  >
+                    Anuluj
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void handleDeleteRun(runToDelete.run_id)}
+                  >
+                    Usuń
+                  </button>
+                </div>
+              )}
             </section>
           )}
 
@@ -900,16 +1086,16 @@ export default function App(): JSX.Element {
             <ResultReport
               report={selectedReport}
               busy={controlsLocked}
+              accountNote={accountNote}
               onResume={() => void handleResumeReport()}
               onVerify={() => void handleVerifyReport()}
+              onSelect={() => {
+                setActionError(null);
+                setPickerOpen(true);
+              }}
             />
           )}
 
-          {!activeRun && !selectedReport && !visibleSavedIndex && (
-            <div className="idle-bar" aria-label="Gotowość do pracy">
-              <span>Brak historii. Wpisz konto powyżej, aby rozpocząć.</span>
-            </div>
-          )}
         </div>
       </main>
     </div>

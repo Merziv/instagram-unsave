@@ -9,11 +9,13 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from curl_cffi.requests import AsyncSession
 
 from backend.app.models import (
     AbortCode,
+    MediaFile,
     MediaItem,
     MediaKind,
     SavedIndexItem,
@@ -44,6 +46,7 @@ _CDN_JS_RE = re.compile(
 )
 _LSD_RE = re.compile(r'"LSD",\[\],\{"token":"([^"]+)"')
 _DTSG_RE = re.compile(r'"DTSGInitialData",\[\],\{"token":"([^"]+)"')
+_MEDIA_HOST_SUFFIXES = (".fbcdn.net", ".cdninstagram.com")
 _PROFILE_ID_RE = re.compile(r'"profile_id"\s*:\s*"(\d+)"')
 
 DEFAULT_RELAY_OPS: dict[str, str] = {
@@ -267,6 +270,52 @@ def _require_complete_feed_page(
                 retryable_read=False,
             )
     return edges, page_info
+
+
+def is_media_link(url: str) -> bool:
+    """Tell if the link leads to one of Instagram's photo and video servers."""
+    parts = urlsplit(url)
+    return parts.scheme == "https" and (parts.hostname or "").endswith(_MEDIA_HOST_SUFFIXES)
+
+
+def _links_by_width(versions: Any) -> list[tuple[int, str]]:
+    return sorted(
+        (v["width"], v["url"])
+        for v in (versions if isinstance(versions, list) else [])
+        if isinstance(v, dict)
+        and isinstance(v.get("width"), int)
+        and isinstance(v.get("url"), str)
+        and is_media_link(v["url"])
+    )
+
+
+def _image_links(node: dict[str, Any]) -> list[tuple[int, str]]:
+    images = node.get("image_versions2")
+    return _links_by_width(images.get("candidates") if isinstance(images, dict) else None)
+
+
+def _media_files(node: dict[str, Any]) -> list[MediaFile]:
+    """Return every photo and video of a post in the largest size, or [] when there is no link."""
+    slides = node.get("carousel_media")
+    files: list[MediaFile] = []
+    for slide in slides if isinstance(slides, list) and slides else [node]:
+        if not isinstance(slide, dict):
+            continue
+        images = _image_links(slide)
+        videos = _links_by_width(slide.get("video_versions"))
+        files.append(
+            MediaFile(
+                image=images[-1][1] if images else None,
+                video=videos[-1][1] if videos else None,
+                is_video=bool(videos) or slide.get("media_type") == 2,
+            )
+        )
+    return files if any(f.image or f.video for f in files) else []
+
+
+def _author_username(media: dict[str, Any]) -> str:
+    user = media.get("user")
+    return str((user.get("username") if isinstance(user, dict) else None) or "").strip().lower()
 
 
 class InstagramClient:
@@ -626,12 +675,16 @@ class InstagramClient:
             if kind == MediaKind.REEL
             else f"{self.BASE_URL}/p/{code}/"
         )
+        images = _image_links(node)
         return MediaItem(
             media_pk=media_pk,
             code=code,
             kind=kind,
             url=url,
             has_viewer_saved=has_viewer_saved,
+            thumbnail_url=images[0][1] if images else None,
+            media=_media_files(node),
+            author_username=_author_username(node) or None,
         )
 
     async def verify_session(self) -> tuple[str, str]:
@@ -871,7 +924,10 @@ class InstagramClient:
         )
 
     async def fetch_media_saved_status(self, code: str) -> bool:
-        """Read-only lookup of has_viewer_saved for a Reels-only clip absent from the main grid."""
+        return (await self.fetch_media_details(code))[0]
+
+    async def fetch_media_details(self, code: str) -> tuple[bool, list[MediaFile]]:
+        """Read has_viewer_saved and the file links of one post, which the Reels tab does not give."""
         body = await self._post_graphql(
             "PolarisPostRootQuery",
             {"shortcode": code, "include_longform_landscape_cover": False},
@@ -891,16 +947,15 @@ class InstagramClient:
                 retryable_read=False,
             )
         media = items[0]
-        return bool(
-            self._parse_saved_flag(
-                media,
-                require_saved_flag=True,
-                missing_message=(
-                    "Odpowiedź szczegółów rolki nie zawiera pola 'has_viewer_saved' — "
-                    "przerwano dla bezpieczeństwa wyniku."
-                ),
-            )
+        is_saved = self._parse_saved_flag(
+            media,
+            require_saved_flag=True,
+            missing_message=(
+                "Odpowiedź szczegółów rolki nie zawiera pola 'has_viewer_saved', "
+                "przerwano dla bezpieczeństwa wyniku."
+            ),
         )
+        return bool(is_saved), _media_files(media)
 
     async def unsave_media(self, media_pk: str) -> None:
         variables = {"input": {"media_id": str(media_pk)}}
@@ -1002,8 +1057,7 @@ class InstagramClient:
 
             code = str(media.get("code") or "").strip()
             user = media.get("user")
-            raw_username = user.get("username") if isinstance(user, dict) else None
-            username = str(raw_username or "").strip().lower()
+            username = _author_username(media)
             if not media_pk or not code or not username:
                 continue
 

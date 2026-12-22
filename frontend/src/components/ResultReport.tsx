@@ -10,7 +10,10 @@ export interface ResultReportProps {
   report: RunReport;
   onResume?: () => void;
   onVerify?: () => void;
+  onSelect?: () => void;
   busy?: boolean;
+  /** Set when the scan belongs to another account, so only that account may change it. */
+  accountNote?: string | null;
 }
 
 function formatPolishCount(
@@ -118,15 +121,21 @@ export function ResultReport({
   report,
   onResume,
   onVerify,
+  onSelect,
   busy = false,
+  accountNote = null,
 }: ResultReportProps): JSX.Element {
-  const statusInfo = getStatusPresentation(report.status);
+  const isWaitingForChoice = report.phase === "review";
+  const statusInfo = isWaitingForChoice
+    ? { label: "Do wyboru", className: "badge badge-partial" }
+    : getStatusPresentation(report.status);
   const verificationInfo = getVerificationPresentation(report);
 
   const hasUnsaved = report.unsaved_items.length > 0;
   const hasRemaining = report.remaining_items.length > 0;
+  const hasKept = report.kept_items.length > 0;
   const isZeroSavedSuccess =
-    report.status === "success" && !hasUnsaved && !hasRemaining;
+    report.status === "success" && !hasUnsaved && !hasRemaining && !hasKept;
 
   const redGroupHeading =
     report.status === "failed"
@@ -136,6 +145,7 @@ export function ResultReport({
   const showVerifyButton =
     report.verification.status !== "completed" &&
     report.status !== "running" &&
+    (!report.review || hasUnsaved) &&
     Boolean(onVerify);
 
   const showResumeButton = report.resumable;
@@ -148,8 +158,41 @@ export function ResultReport({
           <p className="report-scanned">
             Przeskanowano: {formatBreakdown(report.scanned_posts, report.scanned_reels)}
           </p>
+          {accountNote && <p className="report-scanned">{accountNote}</p>}
         </div>
-        <span className={statusInfo.className}>{statusInfo.label}</span>
+        <div className="report-actions">
+          <span className={statusInfo.className}>{statusInfo.label}</span>
+          {showVerifyButton && (
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || Boolean(accountNote)}
+              onClick={() => onVerify?.()}
+            >
+              Zweryfikuj ponownie (read-only)
+            </button>
+          )}
+          {showResumeButton && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy || Boolean(accountNote)}
+              onClick={() => onResume?.()}
+            >
+              Wznów od punktu zatrzymania
+            </button>
+          )}
+          {report.can_select && (
+            <button
+              type="button"
+              className={`btn${isWaitingForChoice ? " btn-primary" : ""}`}
+              disabled={busy}
+              onClick={() => onSelect?.()}
+            >
+              Otwórz galerię ({report.remaining_items.length + report.kept_items.length})
+            </button>
+          )}
+        </div>
       </header>
 
       <div className="summary-grid">
@@ -174,14 +217,16 @@ export function ResultReport({
         </div>
       </div>
 
-      <div className="verification-row">
-        <span className={verificationInfo.className} title={verificationInfo.title}>
-          {verificationInfo.label}
-        </span>
-        {report.verification.error && (
-          <span className="item-error-reason">{report.verification.error}</span>
-        )}
-      </div>
+      {!isWaitingForChoice && (
+        <div className="verification-row">
+          <span className={verificationInfo.className} title={verificationInfo.title}>
+            {verificationInfo.label}
+          </span>
+          {report.verification.error && (
+            <span className="item-error-reason">{report.verification.error}</span>
+          )}
+        </div>
+      )}
 
       {report.abort_reason && (
         <div className="abort-callout" role="alert" data-testid="abort-reason">
@@ -248,29 +293,24 @@ export function ResultReport({
         </div>
       )}
 
-      {(showResumeButton || showVerifyButton) && (
-        <div className="report-actions">
-          {showResumeButton && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy}
-              onClick={() => onResume?.()}
-            >
-              Wznów od punktu zatrzymania
-            </button>
-          )}
-          {showVerifyButton && (
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={() => onVerify?.()}
-            >
-              Zweryfikuj ponownie (read-only)
-            </button>
-          )}
-        </div>
+      {hasKept && (
+        <details className="link-details" data-testid="kept-group">
+          <summary className="link-group-title">
+            {`Linki do ${isWaitingForChoice ? "zapisanych" : "zostawionych w zapisanych"} (${
+              report.kept_items.length
+            })`}
+          </summary>
+          <ul className="link-list">
+            {report.kept_items.map((item) => (
+              <li key={item.media_pk} className="link-list-item">
+                <span className="kind-tag">{formatKindTag(item.kind)}</span>
+                <a href={item.url} target="_blank" rel="noreferrer" className="link-neutral">
+                  {item.url}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
     </section>
   );

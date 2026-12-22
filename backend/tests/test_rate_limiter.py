@@ -500,3 +500,29 @@ async def test_hourly_limits_are_shared_by_all_runs_and_survive_a_restart(
         await third.wait_before_read()
     with pytest.raises(HourlyPause):  # request number 121: 40 writes and 80 reads came before
         await third.wait_before_read()
+
+
+async def test_estimate_follows_the_limits_and_records_nothing() -> None:
+    recorded: list[float] = []
+
+    async def no_real_sleep(_seconds: float) -> None:
+        raise AssertionError("an estimate must not wait")
+
+    def governor(history: list[tuple[float, bool]]) -> RateGovernor:
+        return RateGovernor(
+            SAFETY_PRESETS[SafetyPresetName.CONSERVATIVE],
+            clock=lambda: 10_000.0,
+            sleep_fn=no_real_sleep,
+            history=history,
+            on_request=lambda at, _is_write: recorded.append(at),
+        )
+
+    fresh = governor([])
+    assert 11 * 3.5 + 15 <= await fresh.estimate_seconds(writes=12, reads=0) <= 11 * 7 + 30
+    assert 2 * 3600 < await fresh.estimate_seconds(writes=106, reads=0) < 2.5 * 3600
+    assert await fresh.estimate_seconds(writes=12, reads=0) == await fresh.estimate_seconds(writes=12, reads=0)
+    assert await fresh.estimate_seconds(writes=12, reads=12) > await fresh.estimate_seconds(writes=12, reads=0)
+
+    # 40 writes were sent just now, so the first new one has to wait for almost an hour.
+    assert await governor([(9_990.0, True)] * 40).estimate_seconds(writes=1, reads=0) > 3500
+    assert recorded == []

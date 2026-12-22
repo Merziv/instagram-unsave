@@ -23,6 +23,10 @@ function getPhaseLabel(phase: RunPhase): string {
       return "Skanowanie postów";
     case "scanning_reels":
       return "Skanowanie rolek";
+    case "review":
+      return "Do wyboru";
+    case "unsaving":
+      return "Usuwanie zaznaczonych";
     case "cooldown":
       return "Przerwa bezpieczeństwa";
     case "verifying":

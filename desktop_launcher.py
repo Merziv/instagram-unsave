@@ -55,8 +55,8 @@ _WINDOWS_ENV_DEFAULTS: dict[str, str] = {
     "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
 }
 
-DEFAULT_WINDOW_WIDTH = 980
-DEFAULT_WINDOW_HEIGHT = 680
+DEFAULT_WINDOW_WIDTH = 1400
+DEFAULT_WINDOW_HEIGHT = 920
 
 
 def get_primary_work_area() -> tuple[int, int, int, int] | None:
@@ -447,6 +447,11 @@ def launch_desktop_app(
 
         if browser_path is not None:
             tmp_profile = Path(tempfile.mkdtemp(prefix="ig_unsave_browser_"))
+            work_area = resolved_work_area_provider()
+            window_width, window_height = DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT
+            if work_area is not None:
+                window_width = min(window_width, work_area[2])
+                window_height = min(window_height, work_area[3])
             cmd = [
                 str(browser_path),
                 f"--app={url}",
@@ -455,13 +460,9 @@ def launch_desktop_app(
                 "--no-default-browser-check",
                 "--disable-extensions",
                 "--disable-features=msEdgeSidebarV2",
-                f"--window-size={DEFAULT_WINDOW_WIDTH},{DEFAULT_WINDOW_HEIGHT}",
+                f"--window-size={window_width},{window_height}",
             ]
-            window_pos = compute_centered_window_position(
-                DEFAULT_WINDOW_WIDTH,
-                DEFAULT_WINDOW_HEIGHT,
-                resolved_work_area_provider(),
-            )
+            window_pos = compute_centered_window_position(window_width, window_height, work_area)
             if window_pos is not None:
                 cmd.append(f"--window-position={window_pos[0]},{window_pos[1]}")
             try:

@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.app.firefox_cookies import extract_instagram_cookies, list_firefox_profiles
+from backend.app.folder_dialog import choose_folder, open_path
 from backend.app.instagram_client import InstagramClient
 from backend.app.models import (
     FirefoxProfileInfo,
@@ -77,6 +78,8 @@ def create_app(
     current_exe_provider: Callable[[], Path | None] | None = None,
     updates_dir: Path | None = None,
     saved_index_service: SavedIndexService | None = None,
+    folder_chooser: Callable[[Path], Path | None] | None = None,
+    path_opener: Callable[[Path], None] | None = None,
 ) -> FastAPI:
     """Build and wire the localhost-only FastAPI application."""
     resolved_db = Path(db_path) if db_path is not None else get_default_db_path()
@@ -150,6 +153,9 @@ def create_app(
     application.state.updates_dir = Path(updates_dir) if updates_dir is not None else None
     application.state.update_apply_lock = update_apply_lock
     application.state.update_staged = False
+    application.state.folder_chooser = folder_chooser or choose_folder
+    application.state.path_opener = path_opener or open_path
+    application.state.download_lock = asyncio.Lock()
 
     resolved_saved_index = (
         saved_index_service

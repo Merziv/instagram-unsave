@@ -421,6 +421,24 @@ class RateGovernor:
         self._write_count += 1
         return slept
 
+    async def estimate_seconds(self, *, writes: int, reads: int) -> float:
+        """Return how long these requests would wait, counted on a fake clock."""
+        start = now = self._clock()
+
+        async def skip(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        # A fixed seed, so the same number of items always shows the same time.
+        trial = RateGovernor(self.config, clock=lambda: now, sleep_fn=skip, rng=random.Random(0))
+        trial._request_timestamps = self._request_timestamps.copy()
+        trial._write_timestamps = self._write_timestamps.copy()
+        for _ in range(writes):
+            await trial.wait_before_write()
+        for _ in range(reads):
+            await trial.wait_before_read()
+        return now - start
+
     async def wait_for_backoff(
         self,
         attempt: int,

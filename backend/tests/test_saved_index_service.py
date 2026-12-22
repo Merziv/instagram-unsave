@@ -816,3 +816,45 @@ async def test_dead_gap_cursor_is_dropped_and_does_not_block_the_older_history(
     assert [cur for cur, _ in client.calls] == [None, "DEAD_GAP", "OLDER_GAP", "DEEP"]
     assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
     assert svc.get_summary("99").tail_complete is True
+
+
+async def test_posts_added_by_a_scan_do_not_hide_newer_saves_from_the_background_index(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    store.upsert_saved_index_items("99", [_item("scanned", "alice")], from_scan=True)
+    pages: dict[str | None, SavedIndexPage | Exception] = {
+        None: SavedIndexPage(items=[_item("new", "bob"), _item("old", "bob")], next_max_id=None, more_available=False),
+    }
+    clients: list[FakeSavedClient] = []
+
+    def _factory(_session: SessionCookies) -> FakeSavedClient:
+        clients.append(FakeSavedClient(pages))
+        return clients[-1]
+
+    svc = SavedIndexService(
+        store=store,
+        client_factory=_factory,
+        has_active_scan=lambda: False,
+        config=SavedIndexConfig(inter_page_delay_range=(0.0, 0.0)),
+        sleep_fn=_no_sleep,
+        now_fn=clock,
+    )
+    await svc.trigger_tick(_session("99"))
+    await svc.wait_for_batch()
+    # A scan is not a first batch, so the list is read once from the top and not twice.
+    assert clients[0].calls == [(None, 50)]
+    assert svc.get_summary("99").indexed_count == 3
+
+    pages[None] = SavedIndexPage(items=[_item("n1", "bob"), _item("scanned", "alice")], next_max_id="P2", more_available=True)
+    pages["P2"] = SavedIndexPage(items=[_item("n2", "bob"), _item("new", "bob")], next_max_id="P3", more_available=True)
+    clock.advance(minutes=30)
+    await svc.trigger_tick(_session("99"))
+    await svc.wait_for_batch()
+    assert [cursor for cursor, _count in clients[1].calls] == [None, "P2"]
+    assert svc.get_summary("99").indexed_count == 5
+    # The list has now shown this post too, so from here on it counts as known.
+    assert store.get_saved_index_known_pks("99", ["scanned"]) == {"scanned"}
+    store.upsert_saved_index_items("99", [_item("scanned", "alice")], from_scan=True)
+    assert store.get_saved_index_known_pks("99", ["scanned"]) == {"scanned"}

@@ -6,6 +6,8 @@ export type RunPhase =
   | "initializing"
   | "scanning_posts"
   | "scanning_reels"
+  | "review"
+  | "unsaving"
   | "cooldown"
   | "verifying"
   | "completed"
@@ -102,6 +104,19 @@ export interface CountBreakdown {
   reels: number;
 }
 
+export interface MediaFile {
+  image: string | null;
+  video: string | null;
+  is_video: boolean;
+}
+
+export interface PostDownload {
+  folder: string;
+  saved: number;
+  skipped: number;
+  complete: boolean;
+}
+
 export interface SavedItemRecord {
   media_pk: string;
   code: string;
@@ -111,6 +126,8 @@ export interface SavedItemRecord {
   current_saved: boolean;
   status: ItemStatus;
   error_reason: string | null;
+  thumbnail_url?: string | null;
+  media?: MediaFile[];
 }
 
 export interface VerificationReport {
@@ -127,16 +144,21 @@ export interface RunReport {
   run_id: string;
   target_username: string;
   target_user_id?: string | null;
+  viewer_user_id?: string | null;
+  viewer_username?: string | null;
   status: RunStatus;
   phase: RunPhase;
   safety_preset: SafetyPresetName;
   verify_after: boolean;
+  review: boolean;
+  can_select: boolean;
   scanned_posts: number;
   scanned_reels: number;
   initial_saved: CountBreakdown;
   current_saved: CountBreakdown;
   unsaved_items: SavedItemRecord[];
   remaining_items: SavedItemRecord[];
+  kept_items: SavedItemRecord[];
   verification: VerificationReport;
   abort_code: AbortCode | null;
   abort_reason: string | null;
@@ -152,6 +174,7 @@ export interface RunCreateRequest {
   container?: string | null;
   safety_preset?: SafetyPresetName;
   verify_after?: boolean;
+  review?: boolean;
 }
 
 export interface RunEvent {

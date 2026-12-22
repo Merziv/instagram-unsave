@@ -1,11 +1,12 @@
 # Instagram Unsave
 
-Local-only Windows desktop and fullstack application (FastAPI + React/TypeScript/Vite, packaged into a single-file `InstagramUnsave.exe`) that reuses your active Firefox Instagram session (`gallery-dl`-style lock-safe SQLite+WAL cookie extraction) to scan all posts and reels of a target Instagram profile, immediately unsave every saved item found, optionally verify the result with a read-only pass, and display a grouped green/red status report.
+Local-only Windows desktop and fullstack application (FastAPI + React/TypeScript/Vite, packaged into a single-file `InstagramUnsave.exe`) that reuses your active Firefox Instagram session (`gallery-dl`-style lock-safe SQLite+WAL cookie extraction) to scan all posts and reels of a target Instagram profile, unsave every saved item found or only the ones you pick from a photo grid, optionally verify the result with a read-only pass, and display a grouped green/red status report.
 
 ## Security & Privacy Guarantees
 
 - **Localhost only + CSRF protection:** The desktop launcher binds to `127.0.0.1` on a free ephemeral port; development mode binds to `127.0.0.1:8000` with CORS restricted to `http://127.0.0.1:5173` and `http://localhost:5173`. Local `/api/*` requests reject non-loopback `Host` headers, and `POST /api/*` requests reject cross-site (`Sec-Fetch-Site: cross-site`) and foreign `Origin` headers.
 - **Zero cookie persistence:** Cookies (`sessionid`, `csrftoken`, `ds_user_id`) are read from a temporary snapshot of Firefox's `cookies.sqlite` (+ `-wal`/`-shm` while Firefox stays open), held strictly in memory for the duration of a request/run, masked in object representations, and never written to SQLite, logs, or API responses. The one exception is the numeric account ID (the value of `ds_user_id`, not a secret): it is kept in local SQLite so that runs and the saved index stay tied to their account, and is returned by the local API.
+- **Photo and video previews:** Links to post photos and videos are kept with the run history in local SQLite. The app window loads the photos, and a video when you play it, straight from Instagram's image servers (`*.fbcdn.net`, `*.cdninstagram.com`) without cookies. The app writes photo and video files only when you download them. The browser cache of its window is in a temporary profile that is deleted on exit. If the app opens in your default browser, photos may stay in that browser's cache.
 
 ## Windows Standalone App (`InstagramUnsave.exe`)
 
@@ -15,7 +16,7 @@ To run the app on Windows without installing Python or Node.js:
 2. Make sure you are signed into Instagram in **Firefox**.
 3. Double-click `InstagramUnsave.exe`:
    - Starts the bundled FastAPI server on `127.0.0.1` using an ephemeral port.
-   - Opens a centered `980×680` dark desktop window (DPI-normalized to the screen work area, with the bundled app icon) using Microsoft Edge, Google Chrome, or Brave in `--app` mode, falling back to your default browser.
+   - Opens a centered `1400×920` dark desktop window (DPI-normalized to the screen work area, with the bundled app icon) using Microsoft Edge, Google Chrome, or Brave in `--app` mode, falling back to your default browser.
    - Automatically verifies your default Firefox Instagram session at startup, displays live session status and your total saved-posts count in the top bar, and gradually builds an automatic local **Top autorzy w zapisanych** index in SQLite.
    - Stores run history and resumable checkpoints in `%LOCALAPPDATA%\InstagramUnsave\runs.db` (outside the executable folder, so updates preserve history; runs interrupted by a crash or forced close are automatically recovered as resumable on next launch).
    - Automatically stops the background server when you close the app window. If the app opened as a tab in your default browser, this can take about a minute after you close the tab.
@@ -157,6 +158,22 @@ Open `http://127.0.0.1:5173` in your browser.
 - If you use **Firefox Multi-Account Containers**, pick the container from the **Kontener** dropdown. Leave it on **Domyślny** for normal (non-container) tabs.
 - You do **not** need to close Firefox: the backend copies `cookies.sqlite`, `cookies.sqlite-wal`, and `cookies.sqlite-shm` into a temporary directory, reads the latest cookies, and deletes the temporary copy immediately.
 
+## Picking What to Unsave
+
+**Skanuj i wybierz** scans the profile without unsaving anything, then shows a photo grid of the saved posts and reels.
+
+- Click a tile to pick it, or Shift+click to pick a range. **Posty** and **Rolki** narrow the grid.
+- The bottom bar shows how long unsaving will take within the hourly caps, including the check. Unsaving starts after you confirm with **Tak, usuń**.
+- With **Weryfikuj wynik (read-only)** on, only the picked items are checked, one request each. The profile is not read again.
+- The scan stays in the history, so you can pick after a restart or pick more later. Tiles picked but not yet confirmed are forgotten when the app closes.
+- Only the account that made a scan can unsave from it. When another account is signed in, the report and the gallery name the right one, and the buttons for unsaving, resuming, verifying and refreshing links are off. The gallery and downloads still work.
+- **Powiększ** shows one photo at a time in the largest size Instagram gave during the scan, usually about 1080 px wide. Click the photo for full resolution, use the arrow keys to move on, and press Space to pick. Click the cover of a reel to play it in the app. While it plays, Space pauses it. **Pobierz to zdjęcie** or **Pobierz ten film** saves only the shown photo or video.
+- **Pobierz zaznaczone** saves all photos and videos of the picked posts to a subfolder `@account` of the folder shown at the top, by default `Instagram Unsave` in your Downloads. **Zmień** picks another folder, and the app remembers it. The files come straight from Instagram's image servers without cookies, so this adds no requests from your account. Files that are already there are skipped. **Otwórz folder** then shows the folder in Explorer. A photo or video downloaded in the large view opens with **Otwórz plik** in the program Windows uses for its type. When the scan has no video link, the cover is saved as `_okladka` and the post counts as incomplete. Scans made by an older version have only one small photo per post, saved as `_podglad`.
+- **Otwórz** and the post links in the report open a tab in the selected Firefox profile, where you are signed in. The tab opens outside containers, unless Firefox itself is set to open instagram.com in one.
+- Photo and video links expire after about 4 days. The tile then shows **Brak zdjęcia**. **Odśwież** on the tile, or **Odśwież link** in the large view, reads new links for that one post. It takes about 10 seconds and two requests from the account that made the scan, counted in its hourly limit. For many posts a new scan needs fewer requests. Picking and the **Otwórz** link work with expired links too.
+- The **×** next to a run in **Historia** deletes the list of found posts and its gallery. Hourly caps, the author index and your saved posts on Instagram stay as they were.
+- After a checkpoint, challenge or block signal from Instagram the run accepts no more picks.
+
 ## Safety Limits & Large Profiles (>1,000 Posts)
 
 To protect your Instagram account when scanning large profiles:
@@ -176,7 +193,7 @@ To protect your Instagram account when scanning large profiles:
 ## Saved Counter & Automatic Local Index (Top Authors)
 
 - **Total saved counter:** During session verification, the app runs a single read-only GraphQL query (`PolarisProfileSavedTabContentQuery`) to display the total item count from **Wszystkie posty** next to the session pill in the top bar (best-effort on transient/schema errors; hard session/checkpoint signals still fail verification and pause background indexing).
-- **Automatic non-invasive local index:** Controlled by the **Auto-indeks** toggle in **Top autorzy w zapisanych** (stored per account in local SQLite, never storing cookies). Clicking any author chip fills **Konto docelowe** immediately; unsaving posts in this app removes them from the local index right away. Posts you unsave elsewhere stay in the index.
+- **Automatic non-invasive local index:** Controlled by the **Auto-indeks** toggle in **Top autorzy w zapisanych** (stored per account in local SQLite, never storing cookies). Clicking any author chip fills **Konto docelowe** immediately, and the field suggests all indexed authors as you type. Every profile scan also adds the saved posts it finds, with no extra requests, even with **Auto-indeks** off. Until the index is complete, scanned accounts therefore rank higher than the rest. Unsaving posts in this app removes them from the local index right away. Posts you unsave elsewhere stay in the index.
 - **Hard background safety limits (enforced server-side):**
   - `50` items/page, max `6` requests per batch (~300 items) with `4.0–7.5 s` random jitter between pages.
   - Hard rolling cap of `30` requests per 24 hours (~1,500 items/day) and a `25 min` minimum gap between batches (waived only for the initial empty index).

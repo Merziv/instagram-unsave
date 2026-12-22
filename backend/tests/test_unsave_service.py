@@ -10,6 +10,7 @@ from backend.app.models import (
     AbortCode,
     CountBreakdown,
     ItemStatus,
+    MediaFile,
     MediaItem,
     MediaKind,
     RunPhase,
@@ -93,6 +94,7 @@ class FakeInstagramClient:
     saved_state: dict[str, bool] = field(default_factory=dict)
     silent_unsave_pks: set[str] = field(default_factory=set)
     unsave_errors: dict[str, list[Exception]] = field(default_factory=dict)
+    detail_media: list[MediaFile] = field(default_factory=list)
     read_gate: asyncio.Event | None = None
     unsave_calls: list[str] = field(default_factory=list)
     unsave_calls_during_verify: list[str] = field(default_factory=list)
@@ -117,6 +119,9 @@ class FakeInstagramClient:
         if self.read_gate is not None:
             await self.read_gate.wait()
         return self.profile
+
+    async def fetch_media_details(self, code: str) -> tuple[bool, list[MediaFile]]:
+        return await self.fetch_media_saved_status(code), self.detail_media  # type: ignore[attr-defined]
 
     async def fetch_posts_page(
         self, user_id: str, max_id: str | None = None, count: int = 33

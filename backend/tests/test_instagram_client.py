@@ -874,3 +874,96 @@ async def test_reads_every_js_file_of_a_page_but_stops_when_the_cdn_is_down() ->
         assert down.js_calls == 25
     finally:
         clear_cdn_ops_cache()
+
+
+async def test_posts_page_takes_the_smallest_image_link_and_only_from_instagram_servers() -> None:
+    def image(url: str, width: int) -> dict[str, Any]:
+        return {"url": url, "width": width, "height": width}
+
+    def node(pk: str, images: Any) -> dict[str, Any]:
+        return {"node": {"pk": pk, "code": f"P{pk}", "has_viewer_saved": True, "image_versions2": images}}
+
+    small = "https://scontent-waw1-1.xx.fbcdn.net/v/small.jpg?oe=1"
+    other = "https://scontent.cdninstagram.com/v/one.jpg?oe=1"
+    transport = MockTransport(
+        [
+            _html_bootstrap(profile_id="555"),
+            _gql_resp({"data": {"user": {"pk": "555", "username": "creator"}}}),
+            _gql_resp(
+                {
+                    "data": {
+                        "xdt_api__v1__feed__user_timeline_graphql_connection": {
+                            "edges": [
+                                node("1", {"candidates": [image("https://a.fbcdn.net/big.jpg", 1216), image(small, 360)]}),
+                                node("2", {"candidates": [image(other, 1080)]}),
+                                node("3", {"candidates": [image("https://fbcdn.net.evil.example/x.jpg", 360)]}),
+                                node("4", {"candidates": [image("http://a.fbcdn.net/x.jpg", 360)]}),
+                                node("5", {"candidates": []}),
+                                node("6", None),
+                                node("7", {"candidates": [None, {"width": 360}, {"url": 5}]}),
+                            ],
+                            "page_info": {"end_cursor": None, "has_next_page": False},
+                        }
+                    }
+                }
+            ),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+    await client.get_profile("creator")
+    page = await client.fetch_posts_page("555")
+    assert [i.thumbnail_url for i in page.items] == [small, other, None, None, None, None, None]
+
+
+def _sized(url: str, width: int) -> dict[str, Any]:
+    return {"url": url, "width": width, "height": width}
+
+
+async def test_scan_keeps_the_largest_links_of_every_photo_and_video_of_a_post() -> None:
+    cdn = "https://a.fbcdn.net/"
+    photo = {"candidates": [_sized(cdn + "s.jpg", 1080), _sized(cdn + "l.jpg", 1216)]}
+    video = [_sized(cdn + "s.mp4", 480), _sized(cdn + "l.mp4", 720), _sized("https://evil.example/x.mp4", 9000)]
+    nodes = [
+        {"image_versions2": photo, "media_type": 1, "user": {"username": "Other.Author"}},
+        {"image_versions2": photo, "media_type": 2, "product_type": "clips", "video_versions": video},
+        {
+            "image_versions2": photo,
+            "media_type": 8,
+            "carousel_media": [
+                {"image_versions2": photo, "media_type": 1},
+                {"image_versions2": photo, "media_type": 2, "video_versions": video},
+                {"image_versions2": photo, "media_type": 2},
+            ],
+        },
+        {"image_versions2": None, "media_type": 1},
+    ]
+    edges = [
+        {"node": {"pk": str(n), "code": f"P{n}", "has_viewer_saved": True, **node}}
+        for n, node in enumerate(nodes)
+    ]
+    feed = {"edges": edges, "page_info": {"end_cursor": None, "has_next_page": False}}
+    transport = MockTransport(
+        [
+            _html_bootstrap(profile_id="555"),
+            _gql_resp({"data": {"user": {"pk": "555", "username": "creator"}}}),
+            _gql_resp({"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": feed}}),
+            _gql_resp(
+                {"data": {"xdt_api__v1__media__shortcode__web_info": {"items": [edges[1]["node"]]}}}
+            ),
+        ]
+    )
+    client = InstagramClient(_session(), transport=transport)
+    await client.get_profile("creator")
+    single, reel, carousel, empty = (await client.fetch_posts_page("555")).items
+
+    image, clip = cdn + "l.jpg", cdn + "l.mp4"
+    assert [m.model_dump() for m in single.media] == [{"image": image, "video": None, "is_video": False}]
+    assert [m.model_dump() for m in reel.media] == [{"image": image, "video": clip, "is_video": True}]
+    assert [(m.image, m.video, m.is_video) for m in carousel.media] == [
+        (image, None, False),
+        (image, clip, True),
+        (image, None, True),
+    ]
+    assert empty.media == []
+    assert (single.author_username, reel.author_username) == ("other.author", None)
+    assert await client.fetch_media_details("P1") == (True, reel.media)
