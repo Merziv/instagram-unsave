@@ -2,15 +2,13 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    branches: ["master"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to publish (e.g. v0.1.0; defaults to v<APP_VERSION>)"
-        required: false
-        type: string
-        default: ""
+
+# A run stopped between two uploads would leave a release without its files.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -20,15 +18,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: "npm"
@@ -51,70 +49,35 @@ jobs:
           npm --prefix frontend ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify release tag matches APP_VERSION
-        id: verify_version
-        shell: pwsh
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = "Stop"
-
-          $AppVersionLines = & python -c "from backend.app.version import APP_VERSION; print(APP_VERSION)"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::Failed to read backend.app.version.APP_VERSION."
-            exit 1
-          }
-          $AppVersion = ([string]($AppVersionLines -join "`n")).Trim()
-          if ([string]::IsNullOrWhiteSpace($AppVersion)) {
-            Write-Host "::error::backend.app.version.APP_VERSION was empty."
-            exit 1
-          }
-
-          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
-            $RawInput = if ($null -ne $env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "" }
-            if (-not [string]::IsNullOrWhiteSpace($RawInput)) {
-              $TargetTag = $RawInput
-            } elseif ($env:GITHUB_REF_TYPE -eq "tag") {
-              $TargetTag = ([string]$env:GITHUB_REF_NAME).Trim()
-            } else {
-              $TargetTag = "v$AppVersion"
-            }
-          } else {
-            if ($env:GITHUB_REF_TYPE -ne "tag") {
-              Write-Host "::error::Expected a git tag ref for release push, got ref_type='$env:GITHUB_REF_TYPE' ref='$env:GITHUB_REF'."
-              exit 1
-            }
-            $TargetTag = ([string]$env:GITHUB_REF_NAME).Trim()
-          }
-
-          if ($TargetTag -cnotmatch '^v\d+\.\d+\.\d+$') {
-            Write-Host "::error::Release tag '$TargetTag' does not match required format 'vMAJOR.MINOR.PATCH' (expected 'v$AppVersion')."
-            exit 1
-          }
-
-          $TagVersion = $TargetTag.Substring(1)
-          if ($TagVersion -cne $AppVersion) {
-            Write-Host "::error::Version mismatch: release tag '$TargetTag' (version '$TagVersion') does not match backend.app.version.APP_VERSION ('$AppVersion'). Update version metadata before tagging to avoid self-update loops."
-            exit 1
-          }
-
-          [System.IO.File]::AppendAllText(
-            $env:GITHUB_OUTPUT,
-            "tag=$TargetTag`n",
-            (New-Object System.Text.UTF8Encoding($false))
-          )
-          Write-Host "Verified release tag '$TargetTag' matches APP_VERSION '$AppVersion'."
-
       - name: Test, build, smoke-check and generate SHA256SUMS.txt
         shell: pwsh
         run: .\scripts\build_release.ps1
 
-      - name: Publish GitHub Release
+      - name: Create or replace the release of this version
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.verify_version.outputs.tag }}
         run: |
-          gh release create $env:RELEASE_TAG dist/InstagramUnsave.exe dist/SHA256SUMS.txt --title $env:RELEASE_TAG --target $env:GITHUB_SHA --generate-notes
+          # An old run started again must not put older code into the release.
+          $Tip = gh api "repos/$env:GITHUB_REPOSITORY/commits/master" --jq .sha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($Tip -ne $env:GITHUB_SHA) {
+            Write-Host "::notice::This is not the newest commit of master, so the release stays as it is."
+            exit 0
+          }
+
+          $Version = python -c "from backend.app.version import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Tag = "v$Version"
+          $Files = "dist/InstagramUnsave.exe", "dist/SHA256SUMS.txt"
+
+          $Releases = gh release list --exclude-drafts --json tagName --jq ".[].tagName"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($Releases -contains $Tag) {
+            gh release upload $Tag $Files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$Tag" -f "sha=$env:GITHUB_SHA" -F force=true --silent
+          } else {
+            gh release create $Tag $Files --title $Tag --target $env:GITHUB_SHA --generate-notes
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,5 +1,3 @@
-"""Tests validating MIT LICENSE and GitHub Actions CI/release workflows."""
-
 from __future__ import annotations
 
 import hashlib
@@ -84,10 +82,10 @@ def test_ci_workflow_configuration() -> None:
     text, doc = _load_workflow(_CI_WORKFLOW_PATH)
 
     assert "windows-latest" in text
-    assert "actions/checkout@v4" in text
-    assert "actions/setup-python@v5" in text
+    assert "actions/checkout@v7" in text
+    assert "actions/setup-python@v7" in text
     assert 'python-version: "3.14"' in text
-    assert "actions/setup-node@v4" in text
+    assert "actions/setup-node@v7" in text
     assert 'node-version: "24"' in text
     assert "frontend/package-lock.json" in text
     assert "python -m pip install --upgrade pip" in text
@@ -111,11 +109,11 @@ def test_ci_workflow_configuration() -> None:
         assert test_job["runs-on"] == "windows-latest"
 
         steps = test_job["steps"]
-        assert any(s.get("uses") == "actions/checkout@v4" for s in steps)
-        py_step = next(s for s in steps if s.get("uses") == "actions/setup-python@v5")
+        assert any(s.get("uses") == "actions/checkout@v7" for s in steps)
+        py_step = next(s for s in steps if s.get("uses") == "actions/setup-python@v7")
         assert str(py_step["with"]["python-version"]) == "3.14"
 
-        node_step = next(s for s in steps if s.get("uses") == "actions/setup-node@v4")
+        node_step = next(s for s in steps if s.get("uses") == "actions/setup-node@v7")
         assert str(node_step["with"]["node-version"]) == "24"
         assert node_step["with"]["cache"] == "npm"
         assert node_step["with"]["cache-dependency-path"] == "frontend/package-lock.json"
@@ -126,17 +124,14 @@ def test_ci_workflow_configuration() -> None:
         assert "npm --prefix frontend run build" in run_blob
 
 
-def test_release_workflow_triggers_permissions_and_toolchain() -> None:
+def test_release_workflow_runs_for_master_only_and_one_at_a_time() -> None:
     text, doc = _load_workflow(_RELEASE_WORKFLOW_PATH)
 
-    assert "v*.*.*" in text
-    assert "workflow_dispatch" in text
-    assert "contents: write" in text
     assert "windows-latest" in text
-    assert "actions/checkout@v4" in text
-    assert "actions/setup-python@v5" in text
+    assert "actions/checkout@v7" in text
+    assert "actions/setup-python@v7" in text
     assert 'python-version: "3.14"' in text
-    assert "actions/setup-node@v4" in text
+    assert "actions/setup-node@v7" in text
     assert 'node-version: "24"' in text
     assert "frontend/package-lock.json" in text
     assert "python -m pip install --upgrade pip" in text
@@ -145,21 +140,17 @@ def test_release_workflow_triggers_permissions_and_toolchain() -> None:
 
     if doc is not None:
         triggers = _get_triggers(doc)
-        assert "v*.*.*" in triggers["push"]["tags"]
-        dispatch = triggers["workflow_dispatch"]
-        assert "tag" in dispatch["inputs"]
-        assert dispatch["inputs"]["tag"]["required"] is False
-        assert dispatch["inputs"]["tag"]["type"] == "string"
+        assert set(triggers) == {"push", "workflow_dispatch"}
+        assert triggers["push"] == {"branches": ["master"]}
 
-        permissions = doc.get("permissions") or doc["jobs"]["build-and-release"].get("permissions")
-        assert isinstance(permissions, dict)
-        assert permissions.get("contents") == "write"
+        assert doc["permissions"] == {"contents": "write"}
+        # A run stopped between two uploads would leave a release without its files.
+        assert doc["concurrency"]["cancel-in-progress"] is False
 
-        job = doc["jobs"]["build-and-release"]
-        assert job["runs-on"] == "windows-latest"
+        assert doc["jobs"]["build-and-release"]["runs-on"] == "windows-latest"
 
 
-def test_release_workflow_gates_builds_and_publishes_in_order() -> None:
+def test_release_workflow_builds_before_it_publishes() -> None:
     _, doc = _load_workflow(_RELEASE_WORKFLOW_PATH)
     if doc is None:
         pytest.skip("PyYAML is required to inspect workflow steps.")
@@ -171,42 +162,19 @@ def test_release_workflow_gates_builds_and_publishes_in_order() -> None:
     # build_release.ps1 takes its tools from .venv
     assert "python -m venv .venv" in install_step["run"]
 
-    idx_gate, gate_step = _find_step(
-        steps,
-        lambda s: "APP_VERSION" in str(s.get("run", ""))
-        and "backend.app.version" in str(s.get("run", "")),
-    )
-    gate_id = gate_step.get("id")
-    assert gate_id, "Version verification gate step must have an `id` for tag output."
-    gate_run = str(gate_step["run"])
-    assert "${{ inputs.tag }}" not in gate_run, (
-        "Pass workflow_dispatch inputs via env:, never interpolate directly in run:."
-    )
-    assert "INPUT_TAG" in (gate_step.get("env") or {})
-    assert "GITHUB_REF_NAME" in gate_run
-    assert "^v\\d+\\.\\d+\\.\\d+$" in gate_run
-    assert "GITHUB_OUTPUT" in gate_run
-
     idx_build, _ = _find_step(
         steps, lambda s: str(s.get("run", "")).startswith(".\\scripts\\build_release.ps1")
     )
     idx_release, release_step = _find_step(
         steps, lambda s: "gh release create" in str(s.get("run", ""))
     )
-    assert idx_install < idx_gate < idx_build < idx_release
+    assert idx_install < idx_build < idx_release
 
     # The job holds a token that can write to the repository: only GitHub's own actions may run.
     for step in steps:
         assert str(step.get("uses", "actions/")).startswith("actions/"), step["uses"]
 
     assert release_step["env"]["GH_TOKEN"] == "${{ github.token }}"
-    assert release_step["env"]["RELEASE_TAG"] == f"${{{{ steps.{gate_id}.outputs.tag }}}}"
-    release_run = str(release_step["run"])
-    assert "gh release create $env:RELEASE_TAG" in release_run
-    assert "dist/InstagramUnsave.exe" in release_run
-    assert "dist/SHA256SUMS.txt" in release_run
-    assert "--target $env:GITHUB_SHA" in release_run
-    assert "--generate-notes" in release_run
 
 
 def test_build_script_tests_before_it_builds_and_checks_the_result() -> None:
@@ -254,60 +222,75 @@ def test_workflows_install_pinned_versions_of_every_dependency() -> None:
     assert names <= pinned, f"Not pinned: {sorted(names - pinned)}"
 
 
+_FAKE_GH = """
+import os, sys
+args = " ".join(sys.argv[1:])
+with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as log:
+    log.write(args + "\\n")
+if args.startswith(os.environ["FAKE_GH_FAILS"]):
+    sys.exit(1)
+if "/commits/master" in args:
+    print(os.environ["FAKE_GH_TIP"])
+if args.startswith("release list"):
+    print(os.environ["FAKE_GH_RELEASES"])
+"""
+_SHA = "a" * 40
+_TAG = f"v{APP_VERSION}"
+_FILES = "dist/InstagramUnsave.exe dist/SHA256SUMS.txt"
+_CREATE = f"release create {_TAG} {_FILES} --title {_TAG} --target {_SHA} --generate-notes"
+_UPLOAD = f"release upload {_TAG} {_FILES} --clobber"
+_MOVE_TAG = f"api -X PATCH repos/o/r/git/refs/tags/{_TAG} -f sha={_SHA} -F force=true --silent"
+
+
 @pytest.mark.skipif(
     sys.platform != "win32" or yaml is None or _find_powershell_executable() is None,
     reason="PowerShell runtime execution test requires Windows + PyYAML + PowerShell",
 )
 @pytest.mark.parametrize(
-    ("event_name", "ref_type", "ref_name", "input_tag", "expected_ok", "expected_tag"),
+    ("releases", "tip", "fails", "expected_ok", "expected_writes"),
     [
-        ("push", "tag", f"v{APP_VERSION}", "", True, f"v{APP_VERSION}"),
-        ("push", "tag", "v99.99.99", "", False, None),
-        ("push", "tag", f"v{APP_VERSION}-rc1", "", False, None),
-        ("push", "tag", APP_VERSION, "", False, None),
-        ("push", "tag", f"V{APP_VERSION}", "", False, None),
-        ("workflow_dispatch", "branch", "master", "", True, f"v{APP_VERSION}"),
-        ("workflow_dispatch", "branch", "master", f"v{APP_VERSION}", True, f"v{APP_VERSION}"),
-        ("workflow_dispatch", "branch", "master", "v9.8.7", False, None),
-        ("workflow_dispatch", "branch", "master", "not-a-tag", False, None),
-        ("workflow_dispatch", "tag", f"v{APP_VERSION}", "", True, f"v{APP_VERSION}"),
-        ("workflow_dispatch", "tag", "v9.9.9", "", False, None),
+        pytest.param("", _SHA, "nothing", True, [_CREATE], id="first-release"),
+        pytest.param("v0.0.1", _SHA, "nothing", True, [_CREATE], id="new-version"),
+        pytest.param(f"v9.9.9\n{_TAG}", _SHA, "nothing", True, [_UPLOAD, _MOVE_TAG], id="same-version"),
+        pytest.param(_TAG, "b" * 40, "nothing", True, [], id="old-run-started-again"),
+        pytest.param(_TAG, _SHA, "api repos", False, [], id="tip-unknown"),
+        pytest.param(_TAG, _SHA, "release list", False, [], id="releases-unknown"),
+        pytest.param(_TAG, _SHA, "release upload", False, [_UPLOAD], id="upload-fails"),
+        pytest.param(_TAG, _SHA, "api -X", False, [_UPLOAD, _MOVE_TAG], id="tag-move-fails"),
+        pytest.param("", _SHA, "release create", False, [_CREATE], id="create-fails"),
     ],
 )
-def test_release_version_gate_powershell_execution(
+def test_publish_step_creates_or_replaces_the_release_of_this_version(
     tmp_path: Path,
-    event_name: str,
-    ref_type: str,
-    ref_name: str,
-    input_tag: str,
+    releases: str,
+    tip: str,
+    fails: str,
     expected_ok: bool,
-    expected_tag: str | None,
+    expected_writes: list[str],
 ) -> None:
     _, doc = _load_workflow(_RELEASE_WORKFLOW_PATH)
     assert doc is not None
-    steps = doc["jobs"]["build-and-release"]["steps"]
-    _, gate_step = _find_step(
-        steps,
-        lambda s: "APP_VERSION" in str(s.get("run", ""))
-        and "backend.app.version" in str(s.get("run", "")),
+    _, step = _find_step(
+        doc["jobs"]["build-and-release"]["steps"],
+        lambda s: "gh release create" in str(s.get("run", "")),
     )
+    script_file = tmp_path / "publish.ps1"
+    script_file.write_text(str(step["run"]), encoding="utf-8")
+    (tmp_path / "gh.py").write_text(_FAKE_GH, encoding="utf-8")
+    (tmp_path / "gh.cmd").write_text(f'@"{sys.executable}" "%~dp0gh.py" %*\n', encoding="utf-8")
+    log = tmp_path / "gh.log"
 
-    script_file = tmp_path / "verify_version.ps1"
-    script_file.write_text(str(gate_step["run"]), encoding="utf-8")
-    github_output = tmp_path / "github_output.txt"
-    github_output.write_text("", encoding="utf-8")
-
-    env = os.environ.copy()
-    venv_bin = str(Path(sys.executable).resolve().parent)
-    env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
-    env["PYTHONPATH"] = str(_REPO_ROOT)
-    env["GITHUB_EVENT_NAME"] = event_name
-    env["GITHUB_REF_TYPE"] = ref_type
-    env["GITHUB_REF_NAME"] = ref_name
-    env["GITHUB_REF"] = f"refs/{'tags' if ref_type == 'tag' else 'heads'}/{ref_name}"
-    env["INPUT_TAG"] = input_tag
-    env["GITHUB_OUTPUT"] = str(github_output)
-
+    path = os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), os.environ["PATH"]])
+    env = {
+        **os.environ,
+        "PATH": path,
+        "GITHUB_REPOSITORY": "o/r",
+        "GITHUB_SHA": _SHA,
+        "FAKE_GH_LOG": str(log),
+        "FAKE_GH_TIP": tip,
+        "FAKE_GH_RELEASES": releases,
+        "FAKE_GH_FAILS": fails,
+    }
     shell = _find_powershell_executable()
     assert shell is not None
     result = subprocess.run(
@@ -319,19 +302,11 @@ def test_release_version_gate_powershell_execution(
         timeout=30,
     )
 
-    if expected_ok:
-        assert result.returncode == 0, (
-            f"Expected gate to pass, got {result.returncode}.\n"
-            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
-        output_bytes = github_output.read_bytes()
-        assert not output_bytes.startswith(b"\xef\xbb\xbf"), "GITHUB_OUTPUT should not have BOM"
-        assert f"tag={expected_tag}" in output_bytes.decode("utf-8").splitlines()
-    else:
-        assert result.returncode != 0, (
-            f"Expected gate to fail for event={event_name} ref={ref_name} input={input_tag}.\n"
-            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
+    output = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert (result.returncode == 0) is expected_ok, output
+    calls = log.read_text(encoding="utf-8").splitlines()
+    reads = ("api repos/o/r/commits/master", "release list")
+    assert [call for call in calls if not call.startswith(reads)] == expected_writes, output
 
 
 @pytest.mark.skipif(
