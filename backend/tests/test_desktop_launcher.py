@@ -317,8 +317,66 @@ def test_early_browser_exit_falls_back_to_heartbeat_watchdog_instead_of_killing_
     assert len(heartbeats_sent) == 4
     # 4 heartbeats and the stale timeout.
     assert total_elapsed >= 0.85
+    assert "no signal from the window" in (tmp_path / "launcher.log").read_text(encoding="utf-8")
     assert not profile_holder[0].exists()
     _assert_server_unreachable(url_holder[0])
+
+
+@pytest.mark.parametrize("handover_after_s", [0.0, 0.5])
+def test_window_passed_to_another_browser_process_keeps_the_app_until_it_closes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, handover_after_s: float
+) -> None:
+    import desktop_launcher
+
+    monkeypatch.setenv("IG_UNSAVE_DB_PATH", str(tmp_path / "runs.db"))
+    fake_browser = tmp_path / "msedge.exe"
+    fake_browser.write_bytes(b"")
+    fake_proc = _FakeBrowserProcess()
+    alive_without_heartbeats: list[int] = []
+    window_closed_at: list[float] = []
+    worker_errors: list[BaseException] = []
+
+    def _spawner(cmd: list[str]) -> _FakeBrowserProcess:
+        url = _extract_flag_value(cmd, "--app=")
+        lockfile = Path(_extract_flag_value(cmd, "--user-data-dir=")) / "lockfile"
+
+        def _window() -> None:
+            try:
+                httpx.post(f"{url}/api/app/heartbeat", trust_env=False)
+                time.sleep(handover_after_s)
+                if handover_after_s:
+                    lockfile.touch()
+                fake_proc.close()
+                time.sleep(0.2)  # the new process creates its lock file a moment later
+                lockfile.touch()
+                time.sleep(1.2)  # no heartbeat for much longer than heartbeat_stale_s
+                info = httpx.get(f"{url}/api/app/info", trust_env=False)
+                alive_without_heartbeats.append(info.status_code)
+            except BaseException as exc:  # surfaced below
+                worker_errors.append(exc)
+            finally:
+                lockfile.unlink(missing_ok=True)
+                window_closed_at.append(time.monotonic())
+
+        threading.Thread(target=_window, daemon=True).start()
+        return fake_proc
+
+    exit_code = desktop_launcher.launch_desktop_app(
+        browser_finder=lambda: fake_browser,
+        process_spawner=_spawner,
+        early_exit_threshold_s=0.4,
+        heartbeat_stale_s=0.6,
+        window_gone_s=0.3,
+        poll_interval_s=0.02,
+    )
+
+    assert worker_errors == []
+    assert alive_without_heartbeats == [200]
+    assert exit_code == 0
+    assert time.monotonic() - window_closed_at[0] < 5.0
+    log = (tmp_path / "launcher.log").read_text(encoding="utf-8")
+    assert "window passed to another browser process" in log
+    assert "window closed" in log
 
 
 def test_no_chromium_browser_uses_default_browser_and_shutdown_callback_stops_app(
@@ -583,6 +641,10 @@ def test_unexpected_server_thread_exit_returns_one(
             super().__init__(config)
             server_holder.append(self)
 
+        def run(self, *args: Any, **kwargs: Any) -> None:
+            super().run(*args, **kwargs)
+            raise RuntimeError("socket lost")
+
     monkeypatch.setattr(desktop_launcher.uvicorn, "Server", _CrashingServer)
 
     def _spawner(cmd: list[str]) -> _FakeBrowserProcess:
@@ -606,6 +668,9 @@ def test_unexpected_server_thread_exit_returns_one(
     assert exit_code == 1
     assert fake_proc.terminated is True
     assert not profile_holder[0].exists()
+    log = (tmp_path / "launcher.log").read_text(encoding="utf-8")
+    assert "RuntimeError: socket lost" in log
+    assert "server stopped" in log
 
 
 def test_terminate_process_reaps_after_kill_fallback() -> None:

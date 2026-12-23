@@ -13,8 +13,8 @@ A Windows app that removes the posts and reels of a chosen profile from your Ins
 - At startup the app checks your Instagram session and asks GitHub for a newer version.
 - The server listens on `127.0.0.1` only and rejects requests from other sites.
 - Photos and videos load straight from Instagram's servers, without cookies.
-- Without Edge, Chrome or Brave the app opens in your default browser, which may keep the photos in its cache.
-- The history and the author index are in `%LOCALAPPDATA%\InstagramUnsave\runs.db`.
+- Without Edge, Chrome or Brave the app opens in your default browser, which may keep the photos in its cache. It then ends 5 minutes after you close the tab.
+- The history and the author index are in `%LOCALAPPDATA%\InstagramUnsave\runs.db`. `launcher.log` in the same folder says why the app closed.
 
 ## Notes
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import shutil
 import socket
@@ -11,6 +12,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -20,6 +22,8 @@ import uvicorn
 from backend.app.main import create_app
 from backend.app.runtime_paths import get_default_db_path
 from backend.app.version import APP_VERSION
+
+_log = logging.getLogger("InstagramUnsave")
 
 _BROWSER_SPECS: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ...]], ...] = (
     (
@@ -136,6 +140,20 @@ def _acquire_instance_lock(db_path: Path) -> BinaryIO | None:
         handle.close()
         return None
     return handle
+
+
+def _open_log(db_path: Path) -> logging.Handler:
+    handler = RotatingFileHandler(
+        db_path.with_name("launcher.log"),
+        maxBytes=100_000,
+        backupCount=1,
+        encoding="utf-8",
+        delay=True,
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    _log.setLevel(logging.INFO)
+    _log.addHandler(handler)
+    return handler
 
 
 def _notify_already_running() -> None:
@@ -366,7 +384,8 @@ def launch_desktop_app(
     work_area_provider: Callable[[], tuple[int, int, int, int] | None] | None = None,
     early_exit_threshold_s: float = 2.0,
     initial_heartbeat_timeout_s: float = 30.0,
-    heartbeat_stale_s: float = 75.0,  # browsers may run a hidden tab's timers once a minute
+    heartbeat_stale_s: float = 300.0,  # browsers may run a hidden tab's timers once a minute
+    window_gone_s: float = 5.0,
     poll_interval_s: float = 0.25,
 ) -> int:
     # Before create_app: it marks every 'running' scan in the DB as interrupted.
@@ -375,6 +394,7 @@ def launch_desktop_app(
         _notify_already_running()
         return 0
 
+    log_handler = _open_log(get_default_db_path())
     port = find_free_port(host)
     url = f"http://{host}:{port}"
 
@@ -383,6 +403,7 @@ def launch_desktop_app(
     server_ref: list[uvicorn.Server | None] = [None]
     browser_proc_ref: list[Any] = [None]
     tmp_profile: Path | None = None
+    browser_lock: Path | None = None
 
     def _on_heartbeat() -> None:
         last_heartbeat[0] = time.monotonic()
@@ -403,9 +424,17 @@ def launch_desktop_app(
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
     server_ref[0] = server
 
-    runner_target = (lambda: server_runner(server)) if server_runner is not None else server.run
+    def _run_server() -> None:
+        try:
+            if server_runner is not None:
+                server_runner(server)
+            else:
+                server.run()
+        except Exception:
+            _log.exception("server failed")
+
     server_thread = threading.Thread(
-        target=runner_target,
+        target=_run_server,
         name="uvicorn-server",
         daemon=True,
     )
@@ -420,6 +449,7 @@ def launch_desktop_app(
             require_thread_alive=server_runner is None,
         )
         if not ready:
+            _log.info("server did not start")
             return 0 if shutdown_event.is_set() else 1
 
         resolved_finder = browser_finder if browser_finder is not None else find_app_mode_browser
@@ -437,6 +467,8 @@ def launch_desktop_app(
 
         if browser_path is not None:
             tmp_profile = Path(tempfile.mkdtemp(prefix="ig_unsave_browser_"))
+            # Chromium deletes this file when the last process that uses the profile ends.
+            browser_lock = tmp_profile / "lockfile"
             work_area = resolved_work_area_provider()
             window_width, window_height = DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT
             if work_area is not None:
@@ -475,10 +507,13 @@ def launch_desktop_app(
                             break
                         if browser_proc.poll() is not None:
                             elapsed = time.monotonic() - launch_started
-                            if elapsed >= early_exit_threshold_s:
-                                use_watchdog = False
-                            else:
-                                use_watchdog = True
+                            # Edge sometimes passes the window to a new process and exits.
+                            use_watchdog = elapsed < early_exit_threshold_s or browser_lock.exists()
+                            _log.info(
+                                "window passed to another browser process"
+                                if use_watchdog
+                                else "window closed"
+                            )
                             break
                         shutdown_event.wait(timeout=poll_interval_s)
         else:
@@ -487,6 +522,7 @@ def launch_desktop_app(
 
         if use_watchdog and not server_crashed and not shutdown_event.is_set():
             watchdog_started = time.monotonic()
+            window_seen_at: float | None = None
             while not shutdown_event.is_set():
                 if server_runner is None and not server_thread.is_alive():
                     if not shutdown_event.is_set():
@@ -494,14 +530,25 @@ def launch_desktop_app(
                     break
                 now = time.monotonic()
                 hb = last_heartbeat[0]
-                if hb is None:
+                if browser_lock is not None and browser_lock.exists():
+                    window_seen_at = now
+                elif window_seen_at is not None:
+                    if now - window_seen_at > window_gone_s:
+                        _log.info("window closed")
+                        break
+                elif hb is None:
                     if now - watchdog_started >= initial_heartbeat_timeout_s:
+                        _log.info("no signal from the window since the start")
                         break
-                else:
-                    if now - hb > heartbeat_stale_s and not app.state.service.has_open_stream():
-                        break
+                elif now - hb > heartbeat_stale_s and not app.state.service.has_open_stream():
+                    _log.info("no signal from the window for %.0f s", now - hb)
+                    break
                 shutdown_event.wait(timeout=poll_interval_s)
 
+        if server_crashed:
+            _log.info("server stopped")
+        elif shutdown_event.is_set():
+            _log.info("shutdown requested")
         return 1 if server_crashed else 0
     except KeyboardInterrupt:
         return 0
@@ -512,6 +559,8 @@ def launch_desktop_app(
         instance_lock.close()
         _terminate_process(browser_proc_ref[0])
         _cleanup_temp_dir(tmp_profile)
+        _log.removeHandler(log_handler)
+        log_handler.close()
 
 
 class _NoConsoleSafeArgumentParser(argparse.ArgumentParser):
