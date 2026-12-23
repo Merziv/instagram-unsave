@@ -793,6 +793,7 @@ class UnsaveService:
                 )
 
             pending_seen: list[tuple[str, MediaKind]] = []
+            not_saved: list[str] = []
             try:
                 for item in page.items:
                     if cancel_event.is_set():
@@ -838,6 +839,7 @@ class UnsaveService:
                             state.scanned_posts += 1
 
                     if not is_saved:
+                        not_saved.append(item.media_pk)
                         continue
 
                     if state.viewer_user_id:
@@ -870,6 +872,8 @@ class UnsaveService:
             finally:
                 if pending_seen:
                     self._store.record_seen_media_batch(run_id, pending_seen)
+                if not_saved and state.viewer_user_id:
+                    self._store.drop_from_saved_index(state.viewer_user_id, not_saved)
 
             cursor = _next_cursor(page, seen_cursors)
             if cursor is not None:

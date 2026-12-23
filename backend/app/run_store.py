@@ -97,6 +97,7 @@ class SavedIndexStateRow:
     head_gap_cursor: str | None
     tail_cursor: str | None
     tail_complete: bool
+    next_full_read_at: str | None
     last_batch_at: str | None
     cooldown_until: str | None
     last_error: str | None
@@ -248,6 +249,10 @@ class RunStore:
                 ("saved_index_state", "rate_limits_in_a_row", "INTEGER NOT NULL DEFAULT 0"),
                 ("saved_index_state", "limit_wait_until", "TEXT"),
                 ("saved_index_state", "scan_blocked", "INTEGER NOT NULL DEFAULT 0"),
+                ("saved_index_state", "next_full_read_at", "TEXT"),
+                # The number of the current full read. An item holds the number of the last one that saw it.
+                ("saved_index_state", "full_read", "INTEGER NOT NULL DEFAULT 0"),
+                ("saved_index_items", "full_read", "INTEGER NOT NULL DEFAULT 0"),
                 ("runs", "viewer_user_id", "TEXT"),
                 ("runs", "review", "INTEGER NOT NULL DEFAULT 0"),
                 ("saved_items", "thumbnail_url", "TEXT"),
@@ -730,6 +735,7 @@ class RunStore:
             head_gap_cursor=row["head_gap_cursor"],
             tail_cursor=row["tail_cursor"],
             tail_complete=bool(row["tail_complete"]),
+            next_full_read_at=row["next_full_read_at"],
             last_batch_at=row["last_batch_at"],
             cooldown_until=row["cooldown_until"],
             last_error=row["last_error"],
@@ -789,6 +795,7 @@ class RunStore:
         head_gap_cursor: str | None | object = _UNSET,
         tail_cursor: str | None | object = _UNSET,
         tail_complete: bool | object = _UNSET,
+        next_full_read_at: str | None | object = _UNSET,
         last_batch_at: str | None | object = _UNSET,
         cooldown_until: str | None | object = _UNSET,
         last_error: str | None | object = _UNSET,
@@ -815,6 +822,9 @@ class RunStore:
         if tail_complete is not _UNSET:
             assignments.append("tail_complete = ?")
             values.append(1 if tail_complete else 0)
+        if next_full_read_at is not _UNSET:
+            assignments.append("next_full_read_at = ?")
+            values.append(next_full_read_at)
         if last_batch_at is not _UNSET:
             assignments.append("last_batch_at = ?")
             values.append(last_batch_at)
@@ -912,8 +922,8 @@ class RunStore:
     ) -> set[str]:
         """Return the posts already read from the saved list.
 
-        A post added by a profile scan does not count: the background sync stops at the first
-        known post, so it would miss newer saves further down the list.
+        A post added by a profile scan does not count: the background sync stops at a page of
+        known posts, so it would miss newer saves further down the list.
         """
         unique_pks = list(dict.fromkeys(str(pk) for pk in candidate_pks if pk))
         if not unique_pks:
@@ -961,10 +971,18 @@ class RunStore:
                         author_username,
                         author_user_id,
                         discovered_at,
-                        from_scan
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(viewer_user_id, media_pk) DO UPDATE SET from_scan = 0
-                        WHERE from_scan = 1 AND excluded.from_scan = 0
+                        from_scan,
+                        full_read
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?,
+                        COALESCE(
+                            (SELECT full_read FROM saved_index_state WHERE viewer_user_id = ?), 0
+                        )
+                    )
+                    ON CONFLICT(viewer_user_id, media_pk) DO UPDATE SET
+                        from_scan = MIN(from_scan, excluded.from_scan),
+                        full_read = excluded.full_read
+                        WHERE from_scan > excluded.from_scan OR full_read < excluded.full_read
                     """,
                     (
                         viewer_user_id,
@@ -975,6 +993,7 @@ class RunStore:
                         item.author_user_id,
                         now,
                         1 if from_scan else 0,
+                        viewer_user_id,
                     ),
                 )
                 if cur.rowcount > 0:
@@ -1007,6 +1026,53 @@ class RunStore:
                 (now, viewer_user_id),
             )
         return removed
+
+    def drop_from_saved_index(self, viewer_user_id: str, media_pks: Sequence[str]) -> None:
+        """Forget posts unsaved outside the app. Instagram's own total already leaves them out."""
+        with self._connect() as conn:
+            conn.executemany(
+                "DELETE FROM saved_index_items WHERE viewer_user_id = ? AND media_pk = ?",
+                [(viewer_user_id, pk) for pk in media_pks],
+            )
+
+    def start_full_saved_index_read(self, viewer_user_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE saved_index_state SET full_read = full_read + 1 WHERE viewer_user_id = ?",
+                (viewer_user_id,),
+            )
+
+    def drop_saved_index_items_missing_from_list(
+        self, viewer_user_id: str, min_coverage: float
+    ) -> None:
+        """Forget the posts that the current full read has not shown.
+
+        Nothing goes when the list may have ended too early. Posts known only from a scan stay,
+        because the list may hide them.
+        """
+        with self._connect() as conn:
+            read = conn.execute(
+                """
+                SELECT total_saved_count, full_read, (
+                    SELECT COUNT(*) FROM saved_index_items AS item
+                    WHERE item.viewer_user_id = state.viewer_user_id
+                      AND item.from_scan = 0
+                      AND item.full_read = state.full_read
+                ) AS listed
+                FROM saved_index_state AS state WHERE viewer_user_id = ?
+                """,
+                (viewer_user_id,),
+            ).fetchone()
+            total = read["total_saved_count"]
+            if total is None or read["listed"] * 100 < total * min_coverage:
+                return
+            conn.execute(
+                """
+                DELETE FROM saved_index_items
+                WHERE viewer_user_id = ? AND from_scan = 0 AND full_read < ?
+                """,
+                (viewer_user_id, read["full_read"]),
+            )
 
     def get_download_folder(self) -> str | None:
         with self._connect() as conn:

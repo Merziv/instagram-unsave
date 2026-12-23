@@ -394,7 +394,7 @@ async def test_accounts_have_separate_indexes_and_never_send_at_the_same_time(tm
     assert [a.username for a in svc.get_summary("22").top_authors] == ["auth_b"]
 
 
-async def test_new_posts_are_read_down_to_the_first_known_one_before_the_history(
+async def test_new_posts_are_read_down_to_a_page_of_known_ones_before_the_history(
     tmp_path: Path,
 ) -> None:
     store = RunStore(tmp_path / "runs.db")
@@ -406,15 +406,17 @@ async def test_new_posts_are_read_down_to_the_first_known_one_before_the_history
             None: _page(_item("n1", "bob"), next_max_id="N2"),
             "N2": _page(_item("n2", "bob"), next_max_id="N3"),
             "N3": _page(_item("n3", "bob"), _item("burst1_top", "bob"), next_max_id="X"),
+            "X": _page(_item("burst1_top", "bob"), next_max_id="X2"),
             "GAP_OF_BURST_1": _page(_item("burst1_rest", "bob"), _item("old", "alice"), next_max_id="Y"),
+            "Y": _page(_item("old", "alice"), next_max_id="Y2"),
             "DEEP": _page(_item("deep", "eve")),
         }
     )
     svc = _service(store, client, clock)
 
-    await _ticks(svc, clock, 5)
+    await _ticks(svc, clock, 7)
 
-    assert _cursors(client) == [None, "N2", "N3", "GAP_OF_BURST_1", "DEEP"]
+    assert _cursors(client) == [None, "N2", "N3", "X", "GAP_OF_BURST_1", "Y", "DEEP"]
     assert svc.get_summary("99").indexed_count == 7
     assert store.get_or_create_saved_index_state("99").head_gap_cursor is None
 
@@ -483,21 +485,172 @@ def _complete_index(store: RunStore, total: int = 2) -> None:
     store.update_saved_index_state("99", tail_complete=True, total_saved_count=total)
 
 
-async def test_a_scan_reads_new_saves_down_to_the_first_known_post(tmp_path: Path) -> None:
+async def test_a_scan_reads_new_saves_down_to_a_page_of_known_posts(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "runs.db")
     _complete_index(store, total=4)
     client = FakeSavedClient(
         {
             None: _page(_item("n1", "eve"), next_max_id="G"),
             "G": _page(_item("n2", "eve"), _item("k1", "alice"), next_max_id="X"),
+            "X": _page(_item("k1", "alice"), _item("k2", "bob"), next_max_id="Y"),
         }
     )
     svc = _service(store, client, FakeClock())
 
     assert await svc.read_new_posts("99", client.fetch_saved_posts_page) is True
-    assert _cursors(client) == [None, "G"]
+    assert _cursors(client) == [None, "G", "X"]
     assert store.get_saved_index_known_pks("99", ["n1", "n2"]) == {"n1", "n2"}
-    assert svc.get_summary("99").requests_last_24h == 2
+    assert svc.get_summary("99").requests_last_24h == 3
+
+
+async def test_a_post_saved_again_does_not_hide_the_new_ones_below_it(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    _complete_index(store)
+    client = FakeSavedClient(
+        {
+            None: _page(_item("n1", "eve"), _item("k2", "bob"), next_max_id="G"),
+            "G": _page(_item("n2", "eve"), _item("k1", "alice")),
+        }
+    )
+    await _service(store, client, FakeClock()).read_new_posts("99", client.fetch_saved_posts_page)
+    assert store.get_saved_index_known_pks("99", ["n1", "n2"]) == {"n1", "n2"}
+
+
+async def test_a_cursor_from_an_earlier_check_is_not_a_loop(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    client = FakeSavedClient(
+        {
+            None: _page(_item("a", "alice"), _item("b", "bob"), next_max_id="AFTER_B"),
+            "AFTER_B": _page(_item("c", "bob"), next_max_id="AFTER_C"),
+            "AFTER_C": _page(_item("d", "bob")),
+        }
+    )
+    svc = _service(store, client, clock)
+    await _ticks(svc, clock, 3)
+
+    # One post removed and one saved, so the first page ends at the same place as before.
+    for new in ("n1", "n2"):
+        client.pages[None] = _page(_item(new, "eve"), _item("b", "bob"), next_max_id="AFTER_B")
+        await _ticks(svc, clock, 1, hours=3)
+        await _ticks(svc, clock, 1)
+        summary = svc.get_summary("99")
+        assert (summary.tail_complete, summary.last_error) == (True, None)
+    assert _cursors(client)[3:] == [None, "AFTER_B", None, "AFTER_B"]
+
+
+async def test_reading_new_posts_down_to_the_end_of_the_list_completes_the_history(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    clock = FakeClock()
+    store.upsert_saved_index_items("99", [_item("k1", "alice")])
+    store.update_saved_index_state("99", tail_cursor="DEEP")
+    client = FakeSavedClient(
+        {
+            None: _page(_item("n1", "bob"), _item("k1", "alice"), next_max_id="G"),
+            "G": _page(_item("deep", "bob")),
+        }
+    )
+    svc = _service(store, client, clock)
+    await _ticks(svc, clock, 2)
+    assert svc.get_summary("99").tail_complete is True
+    clock.advance(minutes=5)
+    assert (await _tick(svc)).reason == "up_to_date"
+
+
+async def _read_once(
+    tmp_path: Path, clock: FakeClock
+) -> tuple[RunStore, FakeSavedClient, SavedIndexService]:
+    store = RunStore(tmp_path / "runs.db")
+    client = FakeSavedClient(
+        {
+            None: _page(_item("a", "alice"), _item("b", "bob"), next_max_id="C1"),
+            "C1": _page(_item("c", "bob"), _item("d", "bob")),
+        }
+    )
+    svc = _service(store, client, clock)
+    await _ticks(svc, clock, 2)
+    client.calls.clear()
+    return store, client, svc
+
+
+async def test_posts_removed_in_the_browser_leave_the_index_after_the_monthly_full_read(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    store, client, svc = await _read_once(tmp_path, clock)
+    store.upsert_saved_index_items("99", [_item("hidden", "eve")], from_scan=True)
+    store.update_saved_index_state("99", total_saved_count=3)
+    client.pages[None] = _page(_item("a", "alice"), _item("b", "bob"), next_max_id="C1")
+    client.pages["C1"] = _page(_item("c", "bob"))
+
+    await _ticks(svc, clock, 1, days=29)
+    clock.advance(minutes=5)
+    assert (await _tick(svc)).reason == "up_to_date"
+    assert _cursors(client) == [None]
+
+    await _ticks(svc, clock, 1, days=1)
+    await _ticks(svc, clock, 1)
+    assert _cursors(client)[1:] == [None, None]
+    summary = svc.get_summary("99")
+    assert (summary.tail_complete, summary.indexed_count) == (True, 5)
+
+    # The rest also after a restart of the app. The list may hide a post that a scan has found.
+    svc = _service(store, client, clock)
+    await _ticks(svc, clock, 1)
+    assert _cursors(client)[3:] == ["C1"]
+    summary = svc.get_summary("99")
+    assert (summary.tail_complete, summary.indexed_count) == (True, 4)
+    assert store.is_in_saved_index("99", "d") is False
+    assert store.is_in_saved_index("99", "hidden") is True
+    clock.advance(minutes=5)
+    assert (await _tick(svc)).reason == "up_to_date"
+
+
+async def test_a_full_read_of_an_emptied_list_empties_the_index(tmp_path: Path) -> None:
+    clock = FakeClock()
+    store, client, svc = await _read_once(tmp_path, clock)
+    store.update_saved_index_state("99", total_saved_count=0)
+    client.pages[None] = _page()
+    await _ticks(svc, clock, 1, days=31)
+    await _ticks(svc, clock, 1)
+    assert svc.get_summary("99").indexed_count == 0
+
+
+@pytest.mark.parametrize("total", [None, 4], ids=["total unknown", "list cut short"])
+async def test_a_full_read_that_may_have_missed_posts_removes_nothing(
+    tmp_path: Path, total: int | None
+) -> None:
+    clock = FakeClock()
+    store, client, svc = await _read_once(tmp_path, clock)
+    store.update_saved_index_state("99", total_saved_count=total)
+    client.pages[None] = _page(_item("a", "alice"))
+
+    await _ticks(svc, clock, 1, days=31)
+    await _ticks(svc, clock, 1)
+    assert _cursors(client) == [None, None]
+    assert svc.get_summary("99").indexed_count == 4
+
+
+async def test_a_dead_cursor_in_a_full_read_keeps_the_index_and_waits_for_the_next_one(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    store, client, svc = await _read_once(tmp_path, clock)
+    store.update_saved_index_state("99", total_saved_count=4)
+    client.pages["C1"] = EXPIRED_CURSOR
+
+    await _ticks(svc, clock, 1, days=31)
+    await _ticks(svc, clock, 2)
+    assert _cursors(client) == [None, None, "C1"]
+    summary = svc.get_summary("99")
+    assert (summary.tail_complete, summary.indexed_count) == (True, 4)
+    assert "od początku" not in (summary.last_error or "")
+
+    await _ticks(svc, clock, 1, hours=4)
+    clock.advance(minutes=5)
+    assert (await _tick(svc)).reason == "up_to_date"
 
 
 @pytest.mark.parametrize(

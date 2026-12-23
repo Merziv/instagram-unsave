@@ -21,7 +21,7 @@ A Windows app that removes the posts and reels of a chosen profile from your Ins
 - In the grid Shift+click picks a range. In the large view Space picks the post.
 - Downloading makes no requests from your account.
 - Photo and video links expire after about 4 days. **Odśwież** renews one post for two requests. For many posts a new scan needs fewer.
-- **Top autorzy** comes from a local index that reads your saved list in the background: one request (50 posts) every 30 to 60 seconds, except during a scan. These requests do not count towards the hourly limits below. Scans add the posts they find, so scanned profiles rank too high until the index is complete. Posts you unsave outside the app stay in it. Each reel missing from the profile's main grid costs a scan one request. With a complete index a scan asks only about the reels in it, and a saved reel missing from the index stays out of the report. The verification after **Rozpocznij usuwanie** still asks about every reel.
+- **Top autorzy** comes from a local index that reads your saved list in the background: one request (50 posts) every 30 to 60 seconds, except during a scan. These requests do not count towards the hourly limits below. Scans add the posts they find, so scanned profiles rank too high until the index is complete. Posts you unsave outside the app leave it when you scan their author or after the next full read of the list, 30 days after the last one. Each reel missing from the profile's main grid costs a scan one request. With a complete index a scan asks only about the reels in it, and a saved reel missing from the index stays out of the report. The verification after **Rozpocznij usuwanie** still asks about every reel.
 
 ## Limits
 

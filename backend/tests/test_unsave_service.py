@@ -875,6 +875,42 @@ async def test_unsave_service_notifies_on_item_unsaved_once_and_updates_saved_in
     assert [a.username for a in summary.top_authors] == ["other"]
 
 
+async def test_scan_drops_posts_unsaved_in_the_browser_from_the_index(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    # The session check has already read the lower total.
+    store.update_saved_index_state("42", total_saved_count=5)
+    for viewer in ("42", "77"):
+        store.upsert_saved_index_items(
+            viewer,
+            [
+                SavedIndexItem(media_pk=pk, code=pk, kind=MediaKind.POST, author_username="creator")
+                for pk in ("1", "2", "3", "other")
+            ],
+        )
+    client = FakeInstagramClient(
+        profile=ProfileInfo("555", "creator", False, True),
+        post_pages={None: [_post("1", True), _post("2", False)]},
+        reel_pages={None: [_reel("3", None)]},  # type: ignore[arg-type]
+    )
+
+    async def fetch_media_saved_status(_code: str) -> bool:
+        return False
+
+    client.fetch_media_saved_status = fetch_media_saved_status  # type: ignore[attr-defined]
+    service = UnsaveService(
+        store=store,
+        client_factory=lambda _s: client,  # type: ignore[arg-type, return-value]
+        governor_factory=_zero_governor,
+    )
+    run_id = service.start_run("creator", _session(), SafetyPresetName.CONSERVATIVE, review=True)
+    await service.wait_for_run(run_id)
+
+    left = {pk for pk in ("1", "2", "3", "other") if store.is_in_saved_index("42", pk)}
+    assert left == {"1", "other"}
+    assert store.get_saved_index_summary("42").total_saved_count == 5
+    assert store.get_saved_index_summary("77").indexed_count == 4
+
+
 async def test_verification_emits_per_page_sse_progress_and_strips_viewer_user_id(
     tmp_path: Path,
 ) -> None:

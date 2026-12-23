@@ -19,6 +19,7 @@ from backend.app.run_store import RunStore, SavedIndexStateRow
 PAGE_SIZE = 50
 MIN_REQUEST_GAP_SECONDS = 30.0
 NEW_POSTS_CHECK_SECONDS = 3 * 3600.0
+FULL_READ_INTERVAL = timedelta(days=30)
 ERROR_PAUSE_SECONDS = 3600.0
 SAFETY_PAUSE_SECONDS = 24 * 3600.0
 # shortcut: a guess, because Instagram may count posts that its list hides. Replace after the first complete index.
@@ -54,8 +55,9 @@ class SavedIndexService:
         self._cancel_event: asyncio.Event | None = None
         self._draining_tasks: set[asyncio.Task[None]] = set()
         self._tick_lock = asyncio.Lock()
-        # A list that leads back to a cursor from here would be read in circles.
-        self._read_cursors: set[str] = set()
+        # A list that leads back to a cursor from its own set would be read in circles.
+        self._history_cursors: set[str] = set()
+        self._new_posts_cursors: set[str] = set()
 
     def is_running(self, viewer_user_id: str | None = None) -> bool:
         if self._active_task is None or self._active_task.done():
@@ -266,7 +268,13 @@ class SavedIndexService:
             return "head", None
         if state.head_gap_cursor:
             return "gap", state.head_gap_cursor.splitlines()[-1]
-        if not state.tail_complete:
+        next_full_read = parse_utc_iso(state.next_full_read_at)
+        if (
+            not state.tail_complete
+            or state.tail_cursor
+            or next_full_read is None
+            or next_full_read <= now
+        ):
             return "tail", state.tail_cursor
         return None
 
@@ -287,7 +295,7 @@ class SavedIndexService:
                 if exc.code in _SECURITY_ABORT_CODES:
                     raise
                 if cursor is not None and "HTTP 400" in exc.reason:
-                    self._drop_cursor(viewer_user_id)
+                    self._drop_cursor(viewer_user_id, part)
                 return False
             self._store_page(viewer_user_id, part, cursor, page)
             gaps = self._gap_cursors(viewer_user_id)
@@ -331,7 +339,7 @@ class SavedIndexService:
             if exc.code in _SECURITY_ABORT_CODES:
                 self.record_account_alarm(viewer_user_id, exc)
             elif cursor is not None and "HTTP 400" in exc.reason:
-                self._drop_cursor(viewer_user_id)
+                self._drop_cursor(viewer_user_id, part)
             else:
                 self.record_safety_cooldown(viewer_user_id, exc.reason, ERROR_PAUSE_SECONDS)
         except Exception as exc:
@@ -354,24 +362,34 @@ class SavedIndexService:
     def _store_page(
         self, viewer_user_id: str, part: str, cursor: str | None, page: SavedIndexPage
     ) -> None:
-        known_pks = self._store.get_saved_index_known_pks(
-            viewer_user_id, [item.media_pk for item in page.items]
+        read_cursors = self._history_cursors if part == "tail" else self._new_posts_cursors
+        if cursor is not None:
+            read_cursors.add(cursor)
+        else:
+            read_cursors.clear()
+            if part == "tail":
+                self._store.start_full_saved_index_read(viewer_user_id)
+        pks = {item.media_pk for item in page.items}
+        # One known post is not enough: a post removed and saved again returns to the top.
+        only_known = bool(pks) and pks == self._store.get_saved_index_known_pks(
+            viewer_user_id, list(pks)
         )
         self._store.upsert_saved_index_items(viewer_user_id, page.items)
-        if cursor is not None:
-            self._read_cursors.add(cursor)
         next_cursor = page.next_max_id if page.more_available else None
-        goes_back = next_cursor in self._read_cursors
+        goes_back = next_cursor in read_cursors
 
+        state = self._store.get_or_create_saved_index_state(viewer_user_id)
+        if next_cursor is None and (
+            part == "tail" or not state.tail_complete or state.tail_cursor
+        ):
+            self._finish_full_read(viewer_user_id)
+            return
         if part == "tail":
             if goes_back:
-                self._drop_cursor(viewer_user_id)
+                self._drop_cursor(viewer_user_id, part)
                 return
             self._store.update_saved_index_state(
-                viewer_user_id,
-                tail_cursor=next_cursor,
-                tail_complete=next_cursor is None,
-                last_error=None,
+                viewer_user_id, tail_cursor=next_cursor, last_error=None
             )
             return
 
@@ -379,9 +397,9 @@ class SavedIndexService:
         gaps = self._gap_cursors(viewer_user_id)
         if part == "gap":
             gaps.pop()
-        if next_cursor and not known_pks:
+        if next_cursor and not only_known:
             if goes_back:
-                self._drop_cursor(viewer_user_id)
+                self._drop_cursor(viewer_user_id, part)
                 return
             gaps.append(next_cursor)
         self._store.update_saved_index_state(
@@ -392,14 +410,32 @@ class SavedIndexService:
         state = self._store.get_or_create_saved_index_state(viewer_user_id)
         return (state.head_gap_cursor or "").splitlines()
 
-    def _drop_cursor(self, viewer_user_id: str) -> None:
-        # shortcut: re-reads pages already indexed (about 540 for 27k posts). Upgrade if cursors die often.
-        self._read_cursors.clear()
+    def _finish_full_read(self, viewer_user_id: str) -> None:
+        self._store.drop_saved_index_items_missing_from_list(viewer_user_id, MIN_COMPLETE_COVERAGE)
         self._store.update_saved_index_state(
-            viewer_user_id, head_gap_cursor=None, tail_cursor=None, tail_complete=False
-        )
-        self.record_safety_cooldown(
             viewer_user_id,
-            "Instagram nie podał dalszej części zapisanych. Indeks zacznie od początku.",
-            ERROR_PAUSE_SECONDS,
+            head_gap_cursor=None,
+            tail_cursor=None,
+            tail_complete=True,
+            next_full_read_at=(self._now_fn() + FULL_READ_INTERVAL).isoformat(),
+            last_error=None,
         )
+
+    def _drop_cursor(self, viewer_user_id: str, part: str) -> None:
+        reason = "Instagram nie podał dalszej części zapisanych."
+        if part == "tail" and self._store.get_or_create_saved_index_state(
+            viewer_user_id
+        ).tail_complete:
+            # Only a repeated read has failed, so no post is missing from the index.
+            self._store.update_saved_index_state(
+                viewer_user_id,
+                tail_cursor=None,
+                next_full_read_at=(self._now_fn() + FULL_READ_INTERVAL).isoformat(),
+            )
+        else:
+            # shortcut: re-reads pages already indexed (about 540 for 27k posts). Upgrade if cursors die often.
+            self._store.update_saved_index_state(
+                viewer_user_id, head_gap_cursor=None, tail_cursor=None, tail_complete=False
+            )
+            reason += " Indeks zacznie od początku."
+        self.record_safety_cooldown(viewer_user_id, reason, ERROR_PAUSE_SECONDS)
